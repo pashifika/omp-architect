@@ -19,7 +19,7 @@ import { Orchestrator, digest, type ReviewMaterial } from "../src/core.ts";
 import { parseConfig } from "../src/config.ts";
 
 const material: ReviewMaterial = {
-  ref: "artifact://1",
+  ref: "local://1.log",
   content: "Independent fixture verification evidence",
   sha256: digest("Independent fixture verification evidence"),
   bytes: Buffer.byteLength("Independent fixture verification evidence"),
@@ -79,7 +79,12 @@ async function fixture() {
     sessionManager,
   } as unknown as ExtensionCommandContext;
   const registry = new AgentRegistry();
-  const manager = { getAllJobs: () => [], waitForOwnerJobs: async () => {} };
+  const manager = {
+    getRunningJobs: () => [],
+    hasPendingDeliveries: () => false,
+    waitForOwnerJobs: async () => true,
+    drainDeliveries: async () => true,
+  };
   const session = (id: string) =>
     ({
       sessionId: id === "main" ? sessionManager.getSessionId() : `fixture-session-${id}`,
@@ -87,11 +92,10 @@ async function fixture() {
       asyncJobManager: manager,
       isStreaming: false,
       hasAdmittedSubmission: false,
-      hasPendingAsyncWork: () => false,
       waitForAdmittedSubmissions: async () => {},
       waitForIrcReplies: async () => {},
-      settleAsyncWork: async () => {},
-      waitForIdle: async () => {},
+      waitForTurnObservations: async () => {},
+      waitForRunEnd: async () => {},
       abort: async () => {
         aborts++;
       },

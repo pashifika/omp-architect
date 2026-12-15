@@ -1,14 +1,10 @@
-import type {
-  AgentRegistry,
-  AgentSession,
-  ExtensionAPI,
-  ExtensionContext,
-} from "@oh-my-pi/pi-coding-agent";
+import type { AgentSession, ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import type { AgentRef, AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 
-type Ref = NonNullable<ReturnType<AgentRegistry["get"]>>;
 export interface NativeAsyncHost {
   session: AgentSession;
-  registry: AgentRegistry;
+  registry: AgentRegistryApi;
 }
 
 /** Resolve the native owning session, never the process-global job manager. */
@@ -20,6 +16,7 @@ export function nativeAsyncHost(
   const session = registry.get(ctx.agent.id)?.session;
   if (
     !session ||
+    !isLocalAgentSession(session) ||
     session.sessionId !== ctx.sessionManager.getSessionId() ||
     session.getAgentId() !== ctx.agent.id ||
     !session.asyncJobManager
@@ -69,10 +66,10 @@ export class NativeQuiescence {
     );
   }
 
-  private descendants(): Ref[] {
+  private descendants(): AgentRef[] {
     const refs = this.host.registry.list();
     const ids = new Set([this.owner]);
-    const result: Ref[] = [];
+    const result: AgentRef[] = [];
     for (;;) {
       const next = refs.filter(
         (ref) => ref.kind === "sub" && !ids.has(ref.id) && ref.parentId && ids.has(ref.parentId),
@@ -91,24 +88,26 @@ export class NativeQuiescence {
    */
   pending(exceptCalls: ReadonlySet<string> = new Set()): boolean {
     if (!this.current() || this.interrupted.size) return true;
-    if ([...this.calls.keys()].some((id) => !exceptCalls.has(id))) return true;
+    for (const id of this.calls.keys()) if (!exceptCalls.has(id)) return true;
     const main = this.host.session;
-    if (main.hasPendingAsyncWork()) return true;
-    const refs = this.descendants();
-    const owners = new Set([this.owner, ...refs.map((ref) => ref.id)]);
-    if (
-      main
-        .asyncJobManager!.getAllJobs()
-        .some((job) => owners.has(job.ownerId ?? "") && job.status === "running")
-    )
-      return true;
-    return refs.some(
-      (ref) =>
-        ref.status === "running" ||
-        ref.session?.isStreaming ||
-        ref.session?.hasAdmittedSubmission ||
-        ref.session?.hasPendingAsyncWork(),
-    );
+    // Main's current turn is not pending work. A wake queued behind it is.
+    if (main.wakeSources || main.ircWakesPending) return true;
+    const manager = main.asyncJobManager!;
+    const owners = new Set([this.owner]);
+    for (const { id, status, session } of this.descendants()) {
+      if (
+        status === "running" ||
+        session?.isStreaming ||
+        session?.hasPendingWake ||
+        session?.ircWakesPending ||
+        (session && isLocalAgentSession(session) && session.hasAdmittedSubmission)
+      )
+        return true;
+      owners.add(id);
+    }
+    if (manager.getRunningJobs().some((job) => job.ownerId && owners.has(job.ownerId))) return true;
+    for (const ownerId of owners) if (manager.hasPendingDeliveries({ ownerId })) return true;
+    return false;
   }
 
   /**
@@ -118,47 +117,50 @@ export class NativeQuiescence {
    */
   async waitForDrain(signal: AbortSignal): Promise<boolean> {
     if (signal.aborted || !this.current() || this.interrupted.size) return false;
-    let aborted: () => void = () => {};
-    const cancellation = new Promise<never>((_, reject) => {
-      aborted = () => reject(new Error("Native drain observation interrupted"));
-      signal.addEventListener("abort", aborted, { once: true });
-      if (signal.aborted) aborted();
-    });
-    const wait = <T>(value: Promise<T>) => Promise.race([value, cancellation]);
+    // A mirrored worker can stay busy across many scans. Do not retain every
+    // finished race on a single unresolved cancellation promise.
+    const wait = async <T>(value: Promise<T>) => {
+      const cancellation = Promise.withResolvers<never>();
+      const abort = () => cancellation.reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      if (signal.aborted) abort();
+      try {
+        return await Promise.race([cancellation.promise, value]);
+      } finally {
+        signal.removeEventListener("abort", abort);
+      }
+    };
     try {
       for (;;) {
         if (!this.current() || this.interrupted.size || signal.aborted) return false;
         const refs = this.descendants();
-        const sessions = [
-          ...new Set([
-            this.host.session,
-            ...refs.flatMap((ref) => (ref.session ? [ref.session] : [])),
-          ]),
-        ];
+        const sessions = [this.host.session, ...refs.flatMap((ref) => ref.session ?? [])];
+        const local = sessions.filter(isLocalAgentSession);
+        const owners = [this.owner, ...refs.map((ref) => ref.id)];
+        const manager = this.host.session.asyncJobManager!;
+        const jobsSettled = async () => {
+          const settled = await wait(Promise.all(owners.map((id) => manager.waitForOwnerJobs(id))));
+          return settled.every(Boolean);
+        };
+
         // Admission and IRC relay obligations can precede a visible job row.
-        await wait(Promise.all(sessions.map((session) => session.waitForAdmittedSubmissions())));
+        // Worker handles expose the relay fence and mirrored wake/run state,
+        // not the local submission queue or idle waits.
+        await wait(Promise.all(local.map((session) => session.waitForAdmittedSubmissions())));
         await wait(Promise.all(sessions.map((session) => session.waitForIrcReplies())));
-        // Unlike hasPendingAsyncWork(), this includes suppressed/foreground
-        // bodies. Cancelled job status alone is not proof of process exit.
-        await wait(
-          Promise.all(
-            [this.owner, ...refs.map((ref) => ref.id)].map((owner) =>
-              this.host.session.asyncJobManager!.waitForOwnerJobs(owner),
-            ),
-          ),
+        // Include suppressed and foreground bodies. Cancelled status is not
+        // proof of exit, and a settled body may still owe a delivery.
+        if (!(await jobsSettled())) return false;
+        const delivered = await wait(
+          Promise.all(owners.map((ownerId) => manager.drainDeliveries({ filter: { ownerId } }))),
         );
-        await wait(Promise.all(sessions.map((session) => session.settleAsyncWork())));
-        await wait(Promise.all(sessions.map((session) => session.waitForIdle())));
-        // A delivery follow-up may have created another hidden foreground body
-        // under an existing owner; the public pending query cannot see it.
-        await wait(
-          Promise.all(
-            [this.owner, ...refs.map((ref) => ref.id)].map((owner) =>
-              this.host.session.asyncJobManager!.waitForOwnerJobs(owner),
-            ),
-          ),
-        );
-        if (!this.current() || this.interrupted.size) return false;
+        if (!delivered.every(Boolean)) return false;
+        // Run end includes idle and spans pauses; wake-turn observers can
+        // finish later. Their follow-ups can start another hidden body.
+        await wait(Promise.all(local.map((session) => session.waitForRunEnd())));
+        await wait(Promise.all(local.map((session) => session.waitForTurnObservations())));
+        if (!(await jobsSettled())) return false;
+        if (signal.aborted || !this.current() || this.interrupted.size) return false;
         const next = this.descendants();
         const changed =
           next.length !== refs.length ||
@@ -169,17 +171,16 @@ export class NativeQuiescence {
           !changed &&
           !this.pending() &&
           !this.host.session.hasAdmittedSubmission &&
+          !this.host.session.isRunActive &&
           !this.host.session.isStreaming
         )
           return true;
         // Native follow-ups may admit more work; re-read instead of treating
         // one generation's idle as terminal. Yield also avoids stale-ref spins.
-        await wait(new Promise((resolve) => setTimeout(resolve, 20)));
+        await wait(Bun.sleep(20));
       }
     } catch {
       return false;
-    } finally {
-      signal.removeEventListener("abort", aborted);
     }
   }
 }

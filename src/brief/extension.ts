@@ -1,33 +1,32 @@
-import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { createCommandEditor } from "./editor.ts";
-import brief from "./runtime.ts";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { commandArguments } from "./editor.ts";
+import { briefCommand } from "./runtime.ts";
 
 /** The standalone runtime is opt-in; the main extension never imports this entry. */
 export default function briefExtension(pi: ExtensionAPI): void {
-  type Host = Parameters<typeof brief>[0];
   let cwd = process.cwd();
-  brief({
+  const command = briefCommand({
     get cwd() {
       return cwd;
     },
-    pi: {
-      getAgentDir: pi.pi.getAgentDir,
-    },
-    registerCommand: (name, command) =>
-      pi.registerCommand(name, {
-        ...command,
-        handler: async (args, ctx) => {
-          cwd = ctx.cwd;
-          await command.handler(args, ctx);
-        },
-      }),
-    on: (_event, handler) =>
-      pi.on("session_start", (event, ctx) => {
-        cwd = ctx.cwd;
-        ctx.ui.setEditorComponent(createCommandEditor(pi.pi.CustomEditor));
-        // The compatibility surface retains the supplied editor's behavior.
-        handler(event, ctx as unknown as Parameters<Parameters<Host["on"]>[1]>[1]);
-      }),
+    getAgentDir: pi.pi.getAgentDir,
     sendUserMessage: (content) => pi.sendUserMessage(content),
+  });
+  const completion = commandArguments(pi, "brief", command.getArgumentCompletions);
+  const attach = (_event: unknown, ctx: ExtensionContext) => {
+    cwd = ctx.cwd;
+    completion.attach(ctx.ui);
+  };
+  pi.on("session_start", attach);
+  pi.on("session_switch", attach);
+  pi.on("session_branch", attach);
+  pi.on("session_shutdown", completion.dispose);
+  pi.registerCommand("brief", {
+    description: command.description,
+    getArgumentCompletions: completion.suggest,
+    handler(args, ctx) {
+      cwd = ctx.cwd;
+      return command.handler(args, ctx);
+    },
   });
 }

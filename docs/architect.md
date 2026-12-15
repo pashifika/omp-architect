@@ -16,7 +16,7 @@ These model IDs are examples, not availability or quality guarantees. Native `/m
 
 The extension does not lower or override native effort levels, including `xhigh` where the selected model supports it. Review deadlines bound elapsed time, not reasoning effort.
 
-`omp-worker` routes through the implementation role. `omp-explorer` routes through research and exposes only read/grep/find/ls (plus OMP's yield tool). Routing applies only to those two package agents; unrelated agents and explicitly tagged model agents remain under native OMP routing. Configurable role names below override these package agents' frontmatter at spawn time. Subagents cannot invoke architect checkpoints or recursively orchestrate reviews.
+`omp-worker` routes through the implementation role. `omp-explorer` routes through research and exposes only read/grep/find/ls. Routing applies only to those two package agents; unrelated agents and explicitly tagged model agents remain under native OMP routing. Configurable role names below override these package agents' frontmatter at spawn time. Subagents cannot invoke architect checkpoints or recursively orchestrate reviews.
 
 OMP's `@default` agent selector can inherit the active parent model, so the worker uses an explicit `@implementation` role instead. Use `/architect` to inspect the role names, current main model, remaining review usage, and blocked/completion status.
 
@@ -66,7 +66,7 @@ apply outside active Auto.
 The checkpoint API is `{ phase, evidenceRef, steps? }`; the old inline `summary` argument is rejected. Use either:
 
 - `local://architect-review/NAME.md`, authored with OMP's existing `write` tool. `NAME` is 1–80 ASCII letters, digits, underscores or hyphens
-- A complete `artifact://ID` numeric reference from the originating OMP session. Cross-session fallback, fragments, line ranges and arbitrary filesystem paths are not accepted
+- A complete `local://N.log` reference from the originating OMP session, where `N` is a decimal spill ID. Cross-session fallback, fragments, line ranges and arbitrary filesystem paths are not accepted
 
 The checkpoint reads the whole regular UTF-8 file, rejects missing, empty, malformed, NUL-containing, unstable or oversized input, and snapshots the accepted bytes with OMP's `sessionManager.saveArtifact`. This uses native session storage, not a separate artifact store, and requires a persistent OMP session. Even an existing artifact is snapshotted. The reviewer receives the exact admitted body plus SHA-256, byte count, artifact reference and source metadata. Editing the original file cannot change that admitted copy. Input rejection spends no review attempt.
 
@@ -82,7 +82,7 @@ Then call `architect_checkpoint`:
 {"phase":"plan","evidenceRef":"local://architect-review/plan.md","steps":["Inspect the parser and its tests.","Add input validation and boundary tests.","Run the focused test suite."]}
 ```
 
-With the `xd://` interface, write the JSON checkpoint payload as the `content` of a `write` to `xd://architect_checkpoint`. If using Eval, make **two separate foreground JavaScript Eval calls**. Set **`language: "js"` and `reset: true` on each outer Eval tool invocation**, and put the following snippet in its `code` field. The native reset starts a fresh Eval kernel and discards previous Eval variables; it is not an argument to `tool.write`. First author the file:
+If using Eval, make **two separate foreground JavaScript Eval calls**. Set **`language: "js"` and `reset: true` on each outer Eval tool invocation**. The reset starts a fresh Eval kernel and discards previous Eval variables. First author the file:
 
 ```js
 console.log(await tool.write({"path":"local://architect-review/plan.md","content":"Scope: add input validation.\nDesign: reject invalid values at the parser boundary.\nRisk: preserve existing valid inputs.\nVerification: add boundary cases and run the focused tests."}))
@@ -91,10 +91,10 @@ console.log(await tool.write({"path":"local://architect-review/plan.md","content
 After that write succeeds, submit the checkpoint in a second Eval call, again with **`language: "js"` and `reset: true`**:
 
 ```js
-console.log(await tool.write({"path":"xd://architect_checkpoint","content":"{\"phase\":\"plan\",\"evidenceRef\":\"local://architect-review/plan.md\",\"steps\":[\"Inspect the parser and its tests.\",\"Add input validation and boundary tests.\",\"Run the focused test suite.\"]}"}))
+console.log(await tool.architect_checkpoint({"phase":"plan","evidenceRef":"local://architect-review/plan.md","steps":["Inspect the parser and its tests.","Add input validation and boundary tests.","Run the focused test suite."]}))
 ```
 
-While plan/recovery approval is pending, the Eval exception requires the native reset above and accepts only `await tool.write(JSON_LITERAL)` or `console.log(await tool.write(JSON_LITERAL))` (optional trailing semicolon). Missing or unsupported reset stays blocked; direct OMP `write` is unaffected. The strict JSON object must contain only `path` and `content`, targeting the reserved review file or exact checkpoint device. Variables, expressions, extra statements, wrapper functions, other tool calls and async/background mode are not admitted. General Eval and project writes remain gated; normal tool permissions still apply. For recovery, completion or blocked, use the same two-write sequence with the appropriate phase and file body; `steps` is needed only to supply a plan.
+While plan/recovery approval is pending, each Eval call must contain a single `await tool.write(JSON_LITERAL)` for the reserved review file or `await tool.architect_checkpoint(JSON_LITERAL)` for the checkpoint. An enclosing `console.log(...)` and a trailing semicolon are optional. Use only `path` and `content` for the write and only the checkpoint fields shown above for the review. Variables, expressions, extra statements, wrapper functions, other calls and explicit background execution are not admitted. Normal tool permissions still apply. For recovery, completion or blocked, use the same sequence with the appropriate phase and file body; `steps` is needed only to supply a plan.
 
 Put the required review material in the file itself. A long file's ordinary read result can be truncated, so repeatedly reading it is not a reliable handoff. Keep provenance explicit: assistant-authored text, even copied logs, is not independent proof that a command ran. The reviewer compares it with separately supplied host-observed evidence and must block when essential verification is missing.
 
@@ -112,9 +112,9 @@ A `decision: "revise"` with `review.status: "provider_verdict"` is a completed r
 
 After approval, copy `plan.approved.steps` unchanged into todo init/append and **await successful registration before executing other tools**. Do not batch registration and execution: OMP admits calls individually, so a write admitted before a mismatching todo cannot be retroactively blocked. This is not an atomic transaction or a security sandbox.
 
-If todo is denied, the reason identifies the first changed step or differing step count, with pending/approved IDs. The pending plan becomes the attempted todo, while the previously approved canonical steps remain visible through `auto_status` (also `write` to `xd://auto_status`) and `/architect`. Either retry todo with those exact approved steps to restore the approved identity without another review, or call `phase: "plan"` to review the changed pending steps within the remaining allowance. Then await todo success. An empty replacement cannot clear an existing plan gate. After a terminal stop, a new user request is required; status inspection remains available.
+If todo is denied, the reason identifies the first changed step or differing step count, with pending/approved IDs. The pending plan becomes the attempted todo, while the previously approved canonical steps remain visible through `auto_status` and `/architect`. Either retry todo with those exact approved steps to restore the approved identity without another review, or call `phase: "plan"` to review the changed pending steps within the remaining allowance. Then await todo success. An empty replacement cannot clear an existing plan gate. After a terminal stop, a new user request is required; status inspection remains available.
 
-The native `architect_checkpoint` tool and `write` to the exact canonical path `xd://architect_checkpoint` share the same checkpoint identity for guards and result handling. Likewise, native `auto_status` and `write` to `xd://auto_status` remain read-only status operations. Checkpoint results are not ordinary write evidence or repeated tool failures, so they neither invalidate their own approval nor trigger spurious recovery. The reserved review-file write and literal Eval carriers above are additional narrow admission exceptions. Their ordinary tool results still enter host evidence; unknown devices and other writes remain subject to the plan/recovery guards.
+Checkpoint results do not invalidate their own approval or count as repeated execution failures. `auto_status` remains read-only. The reserved review-file write and literal Eval calls above are narrow admission exceptions. Their ordinary tool results still enter host evidence; other writes remain subject to the plan/recovery guards.
 
 Admission denials are recorded at `tool_call`, because OMP does not emit `tool_result` when that hook blocks a call. They use bounded evidence records marked `kind: "gate_denial"` and `executed: false`, and never advance or clear execution-error streaks. Duplicate result delivery for a denied call is ignored. A new denial invalidates completion and any in-flight review as changed evidence; retry within the same allowance.
 

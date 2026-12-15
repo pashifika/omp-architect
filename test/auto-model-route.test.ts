@@ -1,19 +1,16 @@
 import { expect, test } from "bun:test";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent";
+import { AgentRegistry, type AgentSession } from "@oh-my-pi/pi-coding-agent";
 import type { NativeAsyncHost } from "../src/auto/async.ts";
 import {
   nativeProducerModel,
   nativeResultModel,
   nativeReuseError,
   nativeRouteMatches,
-  nativeStageReuseError,
-  nativeStageRouteMatches,
   resolveNativeRoleRoute,
 } from "../src/auto/model-route.ts";
 
 type NativeModel = NonNullable<AgentSession["model"]>;
 type NativeModels = NonNullable<Parameters<typeof resolveNativeRoleRoute>[2]>;
-type NativeRef = NonNullable<ReturnType<NativeAsyncHost["registry"]["get"]>>;
 
 const model = (id: string, provider = "fixture"): NativeModel =>
   ({
@@ -47,7 +44,18 @@ function fixture(roleOverrides: Record<string, string> = {}) {
     resolved.set(selector, selected);
     // OMP's facade returns the model but discards suffix metadata. Invalid
     // suffixes can also resolve with a native warning; admission must reject.
-    for (const level of ["off", "low", "medium", "high", "xhigh", "auto", "inherit", "typo", "hi"])
+    for (const level of [
+      "off",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "persistent",
+      "auto",
+      "inherit",
+      "typo",
+      "hi",
+    ])
       resolved.set(`${selector}:${level}`, selected);
   };
   for (const selected of models) {
@@ -62,18 +70,17 @@ function fixture(roleOverrides: Record<string, string> = {}) {
     bind(`@${role}`, selected);
     bind(`pi/${role}`, selected);
   }
-  const refs = new Map<string, NativeRef>();
+  const registry = new AgentRegistry();
   const session = {
     model: models[1],
     thinkingLevel: "medium",
+    configuredThinkingLevel(this: { thinkingLevel: string }) {
+      return this.thinkingLevel;
+    },
     settings: { getModelRole: (role: string) => roles[role] },
     modelRegistry: { getAvailable: () => models },
     getAgentId: () => "Main",
   } as unknown as AgentSession;
-  const registry = {
-    get: (id: string) => refs.get(id),
-    list: () => [...refs.values()],
-  } as unknown as NativeAsyncHost["registry"];
   const host: NativeAsyncHost = { session, registry };
   const query: NativeModels = {
     current: () => session.model,
@@ -82,18 +89,21 @@ function fixture(roleOverrides: Record<string, string> = {}) {
   };
   const resolve = (role: string, selector?: string) =>
     resolveNativeRoleRoute(role, host, query, selector);
-  const child = (selected: NativeModel = models[0], thinkingLevel = "high") => {
-    const ref = {
+  const child = (selected: NativeModel = models[0], thinkingLevel = "high") =>
+    registry.register({
       id: "leaf",
       parentId: "Main",
       kind: "sub",
       displayName: "Leaf",
-      session: { model: selected, thinkingLevel } as AgentSession,
+      session: {
+        model: selected,
+        thinkingLevel,
+        configuredThinkingLevel(this: { thinkingLevel: string }) {
+          return this.thinkingLevel;
+        },
+      } as unknown as AgentSession,
       status: "idle",
-    } as NativeRef;
-    refs.set(ref.id, ref);
-    return ref;
-  };
+    });
   return { models, roles, resolved, bind, host, query, resolve, child };
 }
 
@@ -157,6 +167,9 @@ test("explicit default aliases inherit the live model and effort instead of stal
   );
   Object.assign(host.session, { model: models[2], thinkingLevel: "low" });
   expect(resolve("omp-worker", "@default").route?.selector).toBe("fixture/reviewer:low");
+  Object.assign(host.session, { configuredThinkingLevel: () => "auto" });
+  expect(resolve("omp-worker", "@default").error).toContain("concrete supported");
+  expect(resolve("omp-worker", "@default:high").route?.selector).toBe("fixture/reviewer:high");
 });
 
 test("missing facade, unknown roles and unavailable models fail closed", () => {
@@ -191,6 +204,13 @@ test("effort support comes from native capabilities, including non-reasoning off
   expect(resolve("omp-worker", "sonnet:off").route?.thinkingLevel).toBe("off");
 });
 
+test("native persistent effort is honored only when the chosen model advertises it", () => {
+  const { models, resolve } = fixture();
+  expect(resolve("omp-worker", "sonnet:persistent").error).toContain("cannot honor thinking level");
+  Object.assign(models[0], { thinking: { efforts: ["low", "medium", "high", "persistent"] } });
+  expect(resolve("omp-worker", "sonnet:persistent").route?.thinkingLevel).toBe("persistent");
+});
+
 test("literal colon model IDs are not mistaken for effort selectors", () => {
   const { models, bind, resolve } = fixture();
   const literal = model("literal:high");
@@ -217,6 +237,8 @@ test("native upstream routing metadata is exact and ambiguous routing fails clos
   Object.assign(routed, { compat: { openRouterRouting: { only: ["upstream-a"] } } });
   models.push(routed);
   bind("routed", routed);
+  expect(resolve("omp-worker", "routed:high").route?.selector).toBe("gateway/routed:high");
+  Object.assign(routed, { baseUrl: "https://openrouter.ai/api/v1" });
   expect(resolve("omp-worker", "routed:high").route?.selector).toBe(
     "gateway/routed@upstream-a:high",
   );
@@ -242,6 +264,12 @@ test("reuse requires a live direct child with matching native provider, model an
   expect(nativeReuseError(host, "leaf", route)).toContain("fresh native task");
   Object.assign(ref.session!, { model: model("sonnet"), configuredThinkingLevel: () => "auto" });
   expect(nativeReuseError(host, "leaf", route)).toContain("fresh native task");
+  Object.assign(ref.session!, { configuredThinkingLevel: () => "high" });
+  expect(nativeReuseError(host, "leaf", route)).toBeUndefined();
+  // A worker's peer-only handle carries effective effort but not auto/explicit policy.
+  Object.assign(ref.session!, { configuredThinkingLevel: undefined });
+  expect(nativeReuseError(host, "leaf", route)).toContain("fresh native task");
+  expect(nativeReuseError(host, "leaf", resolve("omp-worker", "sonnet").route)).toBeUndefined();
   Object.assign(ref.session!, { configuredThinkingLevel: () => "high" });
   ref.parentId = "Other";
   expect(nativeReuseError(host, "leaf", route)).toContain("fresh native task");
@@ -317,11 +345,6 @@ test("native result attribution can prove a live child model absent from the reg
     modelIdentity: "fixture/custom-child",
     thinkingLevel: "low",
   });
-});
-
-test("temporary compatibility helper exports preserve neutral behavior", () => {
-  expect(nativeStageRouteMatches).toBe(nativeRouteMatches);
-  expect(nativeStageReuseError).toBe(nativeReuseError);
 });
 
 test("role routing loads from isolated source without SDK runtime or workflow files", async () => {

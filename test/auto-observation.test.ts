@@ -45,9 +45,7 @@ function event(): AutoEvent {
     outputFingerprint: "output-1",
     outcome: "progress",
     reason: "One native result observed",
-    nativeReceipts: [
-      { receiptId: "receipt-1", artifactRef: "artifact://native-1", sha256: "hash" },
-    ],
+    nativeReceipts: [{ receiptId: "receipt-1", artifactRef: "local://1.log", sha256: "hash" }],
     decision: {
       choice: "skill_0",
       criterion: "The full skill description",
@@ -131,9 +129,7 @@ describe("bounded Auto observations", () => {
       eventId: record.eventId,
       outcome: "progress",
       evidenceRefs: ["native-event:previous"],
-      nativeReceipts: [
-        { receiptId: "receipt-1", artifactRef: "artifact://native-1", sha256: "hash" },
-      ],
+      nativeReceipts: [{ receiptId: "receipt-1", artifactRef: "local://1.log", sha256: "hash" }],
     });
     expect(summary.changeFacts.contextFiles).toBeDefined();
     expect(summary.changeFacts.skillRecord.content).toBeDefined();

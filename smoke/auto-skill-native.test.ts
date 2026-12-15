@@ -1,10 +1,10 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import { refreshDirsFromEnv } from "@oh-my-pi/pi-utils";
+import { parseSpillUrl, refreshDirsFromEnv } from "@oh-my-pi/pi-utils";
 import { createAssistantMessageEventStream, type AssistantMessage } from "@oh-my-pi/pi-ai";
 import {
   AuthStorage,
@@ -17,12 +17,10 @@ import {
 import { loadSkillsFromDir } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { ArtifactManager } from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { extensionFactory } from "../src/extension.ts";
 import { readRasenSnapshot } from "../src/auto/rasen.ts";
 import { readAutoHistory } from "../src/auto/journal.ts";
-import type { NativeActionAdmission } from "../src/auto/evidence.ts";
 import { withAgentDir } from "./isolated-host.ts";
 
 const commit = "f0ae20d19a30c265ad3f3ffaaa5bb3cd148d12dd";
@@ -44,7 +42,7 @@ const artifactBodies: Record<string, Record<string, string>> = {
   tasks: { "tasks.md": taskText },
 };
 type Boundary = {
-  action?: { actionId: string; skill: { name: string }; admission: NativeActionAdmission };
+  action?: { actionId: string; skill: { name: string } };
   finishProposed?: boolean;
   status?: string;
   error?: string;
@@ -63,7 +61,7 @@ type Execution = {
 
 /**
  * Actual built Rasen CLI/generated skills/parser/UI read handler and native OMP
- * Main/task/read/write/Bash/yield transport. Jev and model responses are scripted;
+ * Main/task/read/write/Bash transport. Jev and model responses are scripted;
  * business effects are an isolated echo fixture, never live model judgment,
  * publication or archive. Native MemorySessionStorage excludes OS publish-lock
  * and persistent journal behavior from this proof.
@@ -153,11 +151,13 @@ async function skillFixture(deniedShip = false) {
     path.join(cwd, ".omp", "auto.json"),
     JSON.stringify({ rasenExecutable: executable, maxEvidenceChars: 24000 }),
   );
-  for (const name of ["omp-worker", "omp-reviewer"])
+  for (const name of ["omp-worker", "omp-reviewer"]) {
+    const definition = await Bun.file(path.resolve(import.meta.dir, `../agents/${name}.md`)).text();
     await Bun.write(
       path.join(cwd, ".omp", "agents", `${name}.md`),
-      await Bun.file(path.resolve(import.meta.dir, `../agents/${name}.md`)).text(),
+      definition.replace(/^---\n/, "---\nblocking: true\n"),
     );
+  }
   await fs.appendFile(
     path.join(cwd, ".gitignore"),
     "\n.test-artifacts/\nisolated-agent/\nisolated-rasen/\nmodels.yml*\n",
@@ -175,8 +175,6 @@ async function skillFixture(deniedShip = false) {
   auth.keys.setRuntime(provider, "deterministic-fixture-not-a-secret");
   const settings = Settings.isolated({
     "memory.backend": "off",
-    "async.enabled": false,
-    "bash.autoBackground.enabled": false,
     "launch.enabled": false,
     "tools.outputMaxColumns": 0,
     "tools.approvalMode": "yolo",
@@ -199,16 +197,6 @@ async function skillFixture(deniedShip = false) {
     ),
   });
   const registry = new ModelRegistry(auth, path.join(cwd, "models.yml"), { settings });
-  const stores = new Map<string, MemorySessionStorage>();
-  const originalOpen = SessionManager.open.bind(SessionManager);
-  const open = spyOn(SessionManager, "open").mockImplementation(
-    (file, directory, backend, options) => {
-      if (!path.basename(file).startsWith("skill_"))
-        return originalOpen(file, directory, backend, options);
-      if (!stores.has(file)) stores.set(file, new MemorySessionStorage());
-      return originalOpen(file, directory, stores.get(file), options);
-    },
-  );
   const calls = (name: string, args: Record<string, unknown>): Call => ({ name, arguments: args });
   let queue: Call[] = [
     calls("auto_step", {
@@ -241,7 +229,7 @@ async function skillFixture(deniedShip = false) {
   const observedUi: any[] = [];
   const runFile = path.join(initial.ephemeraDir!, "auto-run.json");
   const write = (file: string, content: string) => calls("write", { path: file, content });
-  const read = (file: string) => calls("read", { path: file, limit: 2000 });
+  const read = (file: string) => calls("read", { path: `${file}:raw` });
   const command = `${JSON.stringify(process.execPath)} -e 'const {echo}=await import("./echo.ts"); if(echo(" scoped echo ")!==" scoped echo ") throw new Error("echo contract failed"); console.log("native-echo-verification-ok")'`;
   function task(
     purpose: string,
@@ -263,11 +251,15 @@ async function skillFixture(deniedShip = false) {
       decisionCount: decisions.length,
     });
     return calls("task", {
-      name: id,
-      agent: role,
-      model: action.admission.roleRoutes?.[role]?.selector,
-      task: `Auto action: ${action.actionId}\nFixture execution: ${id}\n${purpose}. Use native tools and retain factual output.`,
-      solutionSpace: "Only this isolated local fixture; no publication, archive or external effect",
+      context: "Only this isolated local fixture; no publication, archive or external effect",
+      tasks: [
+        {
+          name: id,
+          agent: role,
+          task: `Auto action: ${action.actionId}\nFixture execution: ${id}\n${purpose}. Use native tools and retain factual output.`,
+          solutionSpace: "Execute only the assigned skill within the isolated local fixture",
+        },
+      ],
     });
   }
   function planSelectedSkill() {
@@ -423,9 +415,10 @@ async function skillFixture(deniedShip = false) {
     })),
     streamSimple(model, context) {
       requests++;
-      const child = model.id === "leaf" && context.tools?.some((tool) => tool.name === "yield");
-      const main = model.id === "main";
+      const child = model.id === "leaf" && context.tools?.some((tool) => tool.name === "bash");
+      const main = model.id === "main" && context.tools?.some((tool) => tool.name === "task");
       let next: Call | undefined;
+      let report: string | undefined;
       if (main) {
         mainContexts.push(JSON.stringify(context.messages));
         next = queue.shift();
@@ -437,7 +430,8 @@ async function skillFixture(deniedShip = false) {
         if (!execution) throw new Error("Native fixture child lacks its actual execution identity");
         const turn = childTurns.get(execution.id) ?? 0;
         childTurns.set(execution.id, turn + 1);
-        next = execution.calls[turn] ?? calls("yield", { data: JSON.stringify(execution.report) });
+        next = execution.calls[turn];
+        if (!next) report = JSON.stringify(execution.report);
       }
       const toolCalls = next
         ? [{ type: "toolCall" as const, id: `native-${requests}`, ...next }]
@@ -454,7 +448,7 @@ async function skillFixture(deniedShip = false) {
                 type: "text",
                 text: main
                   ? "Local fixture returned its actual native evidence and stated limitations"
-                  : "Local task label",
+                  : (report ?? "Local task label"),
               },
             ],
         stopReason: toolCalls.length ? "toolUse" : "stop",
@@ -486,8 +480,11 @@ async function skillFixture(deniedShip = false) {
     },
   };
   registry.registerProvider(provider, configuration, provider);
-  const manager = SessionManager.inMemory(cwd);
-  manager.adoptArtifactManager(new ArtifactManager(path.join(cwd, ".test-artifacts")));
+  const manager = SessionManager.create(
+    cwd,
+    path.join(cwd, ".test-artifacts"),
+    new MemorySessionStorage(),
+  );
   const { session } = await createAgentSession({
     cwd,
     agentDir,
@@ -661,7 +658,7 @@ async function skillFixture(deniedShip = false) {
     skipPythonPreflight: true,
     spawns: ["omp-worker", "omp-reviewer"].join(","),
     toolNames: ["read", "write", "task", "wait"],
-    cacheWarming: false,
+    cacheWarming: "off",
     bindProcessState: false,
     systemPrompt: "Execute the isolated deterministic native Rasen skill fixture only",
     hasUI: true,
@@ -708,7 +705,7 @@ async function skillFixture(deniedShip = false) {
         `/auto start ${change} -- ${deniedShip ? "Implement the isolated echo then attempt mock ship only subject to native approval." : "Implement and verify the isolated echo, then run the complete review cycle. Return the local result without publication or archive."}`,
       );
       await Promise.all(sends);
-      await session.waitForIdle();
+      await session.waitForRunEnd();
     },
     async status() {
       const deadline = Date.now() + 8000;
@@ -731,12 +728,9 @@ async function skillFixture(deniedShip = false) {
       }
     },
     async bundle(ref: string) {
-      return JSON.parse(
-        await fs.readFile(
-          (await manager.getArtifactPath(ref.replace(/^artifact:\/\//, "")))!,
-          "utf8",
-        ),
-      );
+      const spill = parseSpillUrl(ref);
+      expect(spill).toBeDefined();
+      return JSON.parse(await fs.readFile((await manager.getArtifactPath(String(spill)))!, "utf8"));
     },
     async close() {
       await session.abort();
@@ -746,7 +740,6 @@ async function skillFixture(deniedShip = false) {
         if (child?.session) await child.session.dispose();
         AgentRegistry.global().unregister(execution.id);
       }
-      open.mockRestore();
       auth.close();
       if (oldAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
       else process.env.PI_CODING_AGENT_DIR = oldAgentDir;

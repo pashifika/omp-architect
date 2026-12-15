@@ -1,5 +1,4 @@
 import { nativeAsyncHost } from "./auto/async.ts";
-import { nativeWriteTarget } from "./auto/evidence.ts";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { loadConfig, type Config } from "./config.ts";
 import {
@@ -19,24 +18,6 @@ import {
 import { createReviewer } from "./reviewer.ts";
 import { createAutoController, autoStepCarrier, type AutoDependencies } from "./auto/extension.ts";
 import instructions from "./prompts/orchestration.md" with { type: "text" };
-
-// Only the documented canonical devices share their native tool identity.
-function effectiveToolName(toolName: string, input: object): string {
-  if (toolName === "write") {
-    // Whole-file display selectors are native write spellings. Keep control
-    // devices bookkeeping-only even before the host registers its XD handler.
-    const path = nativeWriteTarget(input)
-      ?.trim()
-      .replace(/^xd:\/\//i, "xd://")
-      .replace(/:(?:raw|conflicts)$/, "");
-    if (path === "xd://architect_checkpoint") return "architect_checkpoint";
-    if (path === "xd://auto_status") return "auto_status";
-    // Legacy Auto bookkeeping stays identifiable, but is not a registered tool.
-    if (path === "xd://auto_record") return "auto_record";
-    if (path === "xd://auto_step") return "auto_step";
-  }
-  return toolName;
-}
 
 type ReviewerFactory = (pi: ExtensionAPI, ctx: ExtensionContext, config: Config) => Reviewer;
 function captureMetadata(details: unknown): unknown {
@@ -312,8 +293,8 @@ export function extensionFactory(
     pi.on("before_subagent_spawn", (event, ctx) => {
       if (ctx.agent.kind !== "main" || !state) return;
       const deny = (reason: string) => {
-        // This host event has no parent tool-call ID. Keep its native identity
-        // as context; do not guess a task result or count another execution failure.
+        // Each refusal has its own identity. Parent task coordinates are context,
+        // not an executed task result or another failure in the recovery streak.
         state!.deny(
           `spawn:${crypto.randomUUID()}`,
           "before_subagent_spawn",
@@ -321,6 +302,10 @@ export function extensionFactory(
             agent: event.agent,
             invocationKind: event.invocationKind,
             ...(event.spawnKey !== undefined ? { spawnKey: event.spawnKey } : {}),
+            ...(event.parentToolCallId !== undefined
+              ? { parentToolCallId: event.parentToolCallId }
+              : {}),
+            ...(event.itemIndex !== undefined ? { itemIndex: event.itemIndex } : {}),
           },
           reason,
         );
@@ -348,12 +333,13 @@ export function extensionFactory(
     pi.on("tool_call", (event, ctx) => {
       if (ctx.agent.kind !== "main") return;
       if (configError) return { block: true, reason: configError };
-      const toolName = effectiveToolName(event.toolName, event.input);
+      const { toolName } = event;
       // Diagnostics must remain available even after Auto or Architect stops.
       if (toolName === "auto_status" && (stopped || !auto.isRunning())) return;
+      const input: Record<string, unknown> = { ...event.input };
       const deny = (reason: string) => {
         auto.rejectToolCall(event.toolCallId);
-        state?.deny(event.toolCallId, toolName, { ...event.input }, reason);
+        state?.deny(event.toolCallId, toolName, input, reason);
         return { block: true as const, reason };
       };
       if (
@@ -366,36 +352,21 @@ export function extensionFactory(
         return deny(
           "OMP Architect stopped this request; start a new user request after resolving the blocker",
         );
-      const autoReason = auto.toolCall(event.toolCallId, toolName, { ...event.input }, ctx);
+      const autoReason = auto.toolCall(event.toolCallId, toolName, input, ctx);
       if (autoReason) return deny(autoReason);
-      const input: Record<string, unknown> = { ...event.input };
-      if (toolName === "architect_checkpoint") {
-        let checkpointInput: unknown = input;
-        if (event.toolName === "write" && typeof input.content === "string") {
-          try {
-            checkpointInput = JSON.parse(input.content);
-          } catch {
-            checkpointInput = undefined;
-          }
-        }
-        if (
-          checkpointInput &&
-          typeof checkpointInput === "object" &&
-          !Array.isArray(checkpointInput) &&
-          Object.keys(checkpointInput).some(
-            (key) => !["phase", "evidenceRef", "steps"].includes(key),
-          )
-        ) {
-          const reason =
-            "Checkpoint accepts only phase, evidenceRef and optional canonical steps; inline summary/body is unsupported";
-          const phase = (checkpointInput as { phase?: string }).phase;
-          state?.rejectReview(
-            phase === "plan" || phase === "recovery" ? phase : "completion",
-            `${ctx.sessionManager.getSessionId()}:${generation}:${event.toolCallId}`.slice(0, 200),
-            reason,
-          );
-          return deny(reason);
-        }
+      if (
+        toolName === "architect_checkpoint" &&
+        Object.keys(input).some((key) => !["phase", "evidenceRef", "steps"].includes(key))
+      ) {
+        const reason =
+          "Checkpoint accepts only phase, evidenceRef and optional canonical steps; inline summary/body is unsupported";
+        const phase = input.phase;
+        state?.rejectReview(
+          phase === "plan" || phase === "recovery" ? phase : "completion",
+          `${ctx.sessionManager.getSessionId()}:${generation}:${event.toolCallId}`.slice(0, 200),
+          reason,
+        );
+        return deny(reason);
       }
       const reviewOnly =
         state &&
@@ -413,7 +384,7 @@ export function extensionFactory(
     };
     pi.on("tool_result", (event, ctx) => {
       if (ctx.agent.kind !== "main" || !state) return;
-      const toolName = effectiveToolName(event.toolName, event.input);
+      const { toolName } = event;
       if (toolName === "eval") {
         const pending = nativeSettlement(event.details, ctx);
         if (pending) {
@@ -500,36 +471,36 @@ export function extensionFactory(
     pi.registerTool({
       name: "architect_checkpoint",
       label: "Architect checkpoint",
+      loadMode: "essential",
       description:
-        "Independent bounded review using a complete native OMP file. Write the body to local://architect-review/NAME.md, then pass evidenceRef only (or an artifact://ID from this session). Default maxReviewBytes is 131072 UTF-8 bytes; oversized files are rejected, never truncated. Inline summary is unsupported. Plan requires canonical steps. Completion inside Eval is queued until its outer execution finishes. Use phase=blocked with a file describing the blocker to stop without review.",
+        "Independent bounded review using a complete native OMP file. Write the body to local://architect-review/NAME.md, then pass that path as evidenceRef (or local://N.log from this session). Default maxReviewBytes is 131072 UTF-8 bytes; oversized files are rejected, never truncated. Inline summary is unsupported. Plan requires canonical steps. Completion inside Eval is queued until its outer execution finishes. Use phase=blocked with a file describing the blocker to stop without review.",
       approval: "read",
-      parameters: Type.Object(
-        {
-          phase: Type.Union([
-            Type.Literal("plan"),
-            Type.Literal("recovery"),
-            Type.Literal("completion"),
-            Type.Literal("blocked"),
-          ]),
-          evidenceRef: Type.String({
-            minLength: 1,
-            maxLength: 160,
-            description:
-              "Complete native file reference: artifact://ID from the originating session or local://architect-review/NAME.md (NAME: 1–80 letters, digits, underscores or hyphens). Default 131072-byte full-body limit; no inline body or summary.",
-          }),
-          steps: Type.Optional(
-            Type.Array(
-              Type.String({
-                minLength: 1,
-                maxLength: 1000,
-                description: "Exact canonical step, 1–1000 characters",
-              }),
-              { minItems: 1, maxItems: 30, description: "1–30 exact canonical steps" },
-            ),
+      // OMP repairs closed schemas by dropping unknown keys. Preserve them so
+      // tool_call and execute can reject mixed file/inline payloads uncharged.
+      parameters: Type.Object({
+        phase: Type.Union([
+          Type.Literal("plan"),
+          Type.Literal("recovery"),
+          Type.Literal("completion"),
+          Type.Literal("blocked"),
+        ]),
+        evidenceRef: Type.String({
+          minLength: 1,
+          maxLength: 160,
+          description:
+            "Complete native file reference: local://N.log from the originating session (N: decimal ID without leading zeros) or local://architect-review/NAME.md (NAME: 1–80 ASCII letters, digits, underscores or hyphens). Default 131072-byte full-body limit; no inline body or summary.",
+        }),
+        steps: Type.Optional(
+          Type.Array(
+            Type.String({
+              minLength: 1,
+              maxLength: 1000,
+              description: "Exact canonical step, 1–1000 characters",
+            }),
+            { minItems: 1, maxItems: 30, description: "1–30 exact canonical steps" },
           ),
-        },
-        { additionalProperties: false },
-      ),
+        ),
+      }),
       async execute(id, params, signal, _update, ctx) {
         if (ctx.agent.kind !== "main")
           return {
@@ -656,10 +627,7 @@ export function extensionFactory(
         if (params.phase === "completion" && auto.handlesCompletion()) {
           if (
             activeEvals.size &&
-            (activeEvals.size !== 1 ||
-              ![...activeEvals.values()].every((input) =>
-                completionCarrier(input, state?.config.maxReviewBytes ?? 131072),
-              ))
+            (activeEvals.size !== 1 || ![...activeEvals.values()].every(completionCarrier))
           ) {
             const verdict = state?.rejectReview(
               "completion",

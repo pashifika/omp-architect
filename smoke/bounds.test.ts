@@ -18,16 +18,15 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools/todo";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
-import type { XdevState } from "@oh-my-pi/pi-coding-agent/tools/xdev";
-import type { ReadToolDetails } from "@oh-my-pi/pi-tui/tools/read";
-import type { TodoPhase, TodoToolDetails } from "@oh-my-pi/pi-tui/tools/todo";
-import type { WriteToolDetails } from "@oh-my-pi/pi-tui/tools/write";
+import type { ReadToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/read";
+import type { TodoPhase, TodoToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
+import type { WriteToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/write";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { extensionFactory } from "../src/extension.ts";
 import type { Reviewer, ReviewRequest, Verdict } from "../src/core.ts";
 
 test("explicit checkpoints at max publish blocked status and abort without another round", async () => {
-  const fixture = await xdCheckpointFixture({ min: 1, max: 1 }, async () => ({
+  const fixture = await checkpointFixture({ min: 1, max: 1 }, async () => ({
     decision: "revise",
     summary: "Tests still fail",
     issues: ["Fix failing test"],
@@ -65,16 +64,13 @@ test("explicit checkpoints at max publish blocked status and abort without anoth
     expect(fixture.requests).toHaveLength(1);
     await fixture.before(continuation!.additionalContext!);
     await expect(
-      fixture.write.execute("continued-completion", {
-        path: "xd://architect_checkpoint",
-        content: JSON.stringify({
-          phase: "completion",
-          evidenceRef: await fixture.evidence("All done"),
-        }),
+      fixture.checkpoint.execute("continued-completion", {
+        phase: "completion",
+        evidenceRef: await fixture.evidence("All done"),
       }),
     ).resolves.toMatchObject({
       isError: true,
-      details: { xdev: { inner: { decision: "revise" } } },
+      details: { decision: "revise" },
     });
     expect(await fixture.stop()).toBeUndefined();
     expect(fixture.requests).toHaveLength(2);
@@ -86,23 +82,20 @@ test("explicit checkpoints at max publish blocked status and abort without anoth
 });
 
 test("ordinary Architect preserves minimum rounds across host before_agent_start continuation delivery", async () => {
-  const fixture = await xdCheckpointFixture({ min: 2, max: 2 });
+  const fixture = await checkpointFixture({ min: 2, max: 2 });
   try {
     const first = await fixture.stop();
     expect(first?.continue).toBe(true);
     expect(fixture.requests).toHaveLength(0);
     await fixture.before(first!.additionalContext!);
     await expect(
-      fixture.write.execute("completion-round-1", {
-        path: "xd://architect_checkpoint",
-        content: JSON.stringify({
-          phase: "completion",
-          evidenceRef: await fixture.evidence("Actual fixture evidence"),
-        }),
+      fixture.checkpoint.execute("completion-round-1", {
+        phase: "completion",
+        evidenceRef: await fixture.evidence("Actual fixture evidence"),
       }),
     ).resolves.toMatchObject({
       isError: true,
-      details: { xdev: { inner: { decision: "revise" } } },
+      details: { decision: "revise" },
     });
     expect(fixture.requests).toHaveLength(1);
     const second = await fixture.stop();
@@ -110,16 +103,13 @@ test("ordinary Architect preserves minimum rounds across host before_agent_start
     expect(fixture.requests).toHaveLength(1);
     await fixture.before(second!.additionalContext!);
     await expect(
-      fixture.write.execute("completion-round-2", {
-        path: "xd://architect_checkpoint",
-        content: JSON.stringify({
-          phase: "completion",
-          evidenceRef: await fixture.evidence("Independent current-state evidence"),
-        }),
+      fixture.checkpoint.execute("completion-round-2", {
+        phase: "completion",
+        evidenceRef: await fixture.evidence("Independent current-state evidence"),
       }),
     ).resolves.toMatchObject({
       isError: false,
-      details: { xdev: { inner: { decision: "approve" } } },
+      details: { decision: "approve" },
     });
     expect(await fixture.stop()).toBeUndefined();
     expect(fixture.requests).toHaveLength(2);
@@ -143,12 +133,12 @@ test("ordinary Architect preserves minimum rounds across host before_agent_start
   }
 });
 
-async function xdCheckpointFixture(
+async function checkpointFixture(
   reviews?: { min: number; max: number },
   reviewer?: Reviewer,
   initialPrompt = "Implement the isolated fixture plan",
 ) {
-  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-architect-xd-"));
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-architect-checkpoint-"));
   try {
     if (reviews)
       await Bun.write(path.join(cwd, ".omp", "architect.json"), JSON.stringify({ reviews }));
@@ -197,6 +187,8 @@ async function xdCheckpointFixture(
       getContextUsage: () => undefined,
       compact: async () => {},
       getSystemPrompt: () => [],
+      getSkills: () => [],
+      setSkillHidden: async () => {},
     });
     const checkpoint = new ExtensionToolWrapper(
       wrapRegisteredTool(extension.tools.get("architect_checkpoint")!, runner),
@@ -223,30 +215,21 @@ async function xdCheckpointFixture(
       wrapRegisteredTool(extension.tools.get("architect_checkpoint")!, childRunner),
       childRunner,
     );
-    const xdev: XdevState = {
-      tools: new Map([
-        [checkpoint.name, checkpoint],
-        [status.name, status],
-      ]),
-      mountedNames: new Set([checkpoint.name, status.name]),
-      builtInNames: new Set(),
-      isActive: () => false,
-    };
     let phases: TodoPhase[] = [];
-    const session = {
+    const session: ToolSession = {
       cwd,
       hasUI: false,
       settings,
       sessionManager,
       enableLsp: false,
-      xdev,
-      getSessionFile: () => sessionManager.getSessionFile(),
+      getSessionSpawns: () => null,
+      getSessionFile: () => sessionManager.getSessionFile() ?? null,
       getSessionId: () => sessionManager.getSessionId(),
       getTodoPhases: () => phases,
       setTodoPhases: (next: typeof phases) => {
         phases = next;
       },
-    } as unknown as ToolSession;
+    };
     const read = new ExtensionToolWrapper<ReadTool["parameters"], ReadToolDetails>(
       new ReadTool(session),
       runner,
@@ -266,9 +249,9 @@ async function xdCheckpointFixture(
       cwd,
       requests,
       async evidence(content: string): Promise<string> {
-        const id = await sessionManager.saveArtifact(content, "architect-review");
-        if (!id) throw new Error("Fixture review artifact was not saved");
-        return `artifact://${id}`;
+        const id = await sessionManager.saveArtifact(content);
+        if (id === undefined) throw new Error("Fixture review artifact was not saved");
+        return `local://${id}.log`;
       },
       checkpoint,
       childCheckpoint,
@@ -308,8 +291,8 @@ async function xdCheckpointFixture(
   }
 }
 
-test("xd checkpoint reviews staged substantial todo before allowing filesystem execution", async () => {
-  const fixture = await xdCheckpointFixture({ min: 2, max: 2 });
+test("native checkpoint reviews staged substantial todo before allowing filesystem execution", async () => {
+  const fixture = await checkpointFixture({ min: 2, max: 2 });
   const steps = ["Implement fixture behavior", "Add fixture coverage", "Record fixture evidence"];
   const pending =
     "Pending plan is not approved. Call architect_checkpoint phase=plan before execution.";
@@ -329,18 +312,14 @@ test("xd checkpoint reviews staged substantial todo before allowing filesystem e
     expect(fixture.requests).toHaveLength(0);
     await fixture.before(continuation!.additionalContext!);
 
-    // Exercise the documented transport, not a direct call to the registered checkpoint.
     await expect(
-      fixture.write.execute("plan-round-1", {
-        path: "xd://architect_checkpoint",
-        content: JSON.stringify({
-          phase: "plan",
-          evidenceRef: await fixture.evidence("Review the staged fixture steps"),
-        }),
+      fixture.checkpoint.execute("plan-round-1", {
+        phase: "plan",
+        evidenceRef: await fixture.evidence("Review the staged fixture steps"),
       }),
     ).resolves.toMatchObject({
       isError: true,
-      details: { xdev: { tool: "architect_checkpoint", inner: { decision: "revise" } } },
+      details: { decision: "revise" },
     });
     expect(fixture.requests).toHaveLength(1);
     expect(JSON.parse(fixture.requests[0].evidence).pendingPlan).toEqual(steps);
@@ -348,16 +327,13 @@ test("xd checkpoint reviews staged substantial todo before allowing filesystem e
       fixture.write.execute("still-blocked-file", { path: file, content: "fixture evidence\n" }),
     ).rejects.toThrow(pending);
     await expect(
-      fixture.write.execute("plan-round-2", {
-        path: "xd://architect_checkpoint",
-        content: JSON.stringify({
-          phase: "plan",
-          evidenceRef: await fixture.evidence("Independent current-state fixture review"),
-        }),
+      fixture.checkpoint.execute("plan-round-2", {
+        phase: "plan",
+        evidenceRef: await fixture.evidence("Independent current-state fixture review"),
       }),
     ).resolves.toMatchObject({
       isError: false,
-      details: { xdev: { tool: "architect_checkpoint", inner: { decision: "approve" } } },
+      details: { decision: "approve" },
     });
     expect(fixture.requests).toHaveLength(2);
     expect(fixture.requests.map((request) => request.phase)).toEqual(["plan", "plan"]);
@@ -381,24 +357,21 @@ test("xd checkpoint reviews staged substantial todo before allowing filesystem e
   }
 });
 
-test("xd completion approval survives its outer write result but fresh filesystem evidence invalidates it", async () => {
-  const fixture = await xdCheckpointFixture({ min: 1, max: 2 });
+test("native approval survives its own result but fresh filesystem evidence invalidates it", async () => {
+  const fixture = await checkpointFixture({ min: 1, max: 2 });
   try {
     await expect(
-      fixture.write.execute("completion-review", {
-        path: "xd://architect_checkpoint",
-        content: JSON.stringify({
-          phase: "completion",
-          evidenceRef: await fixture.evidence("Review the completed fixture evidence"),
-        }),
+      fixture.checkpoint.execute("completion-review", {
+        phase: "completion",
+        evidenceRef: await fixture.evidence("Review the completed fixture evidence"),
       }),
     ).resolves.toMatchObject({
       isError: false,
-      details: { xdev: { tool: "architect_checkpoint", inner: { decision: "approve" } } },
+      details: { decision: "approve" },
     });
     expect(fixture.requests).toHaveLength(1);
     expect(await fixture.stop()).toBeUndefined();
-    // The outer write tool_result must not spend another completion review.
+    // A checkpoint's own result must not spend another completion review.
     expect(fixture.requests).toHaveLength(1);
 
     const file = path.join(fixture.cwd, "fresh-evidence.txt");
@@ -409,16 +382,13 @@ test("xd completion approval survives its outer write result but fresh filesyste
     expect(fixture.requests).toHaveLength(1);
     await fixture.before(continuation!.additionalContext!);
     await expect(
-      fixture.write.execute("fresh-completion-review", {
-        path: "xd://architect_checkpoint",
-        content: JSON.stringify({
-          phase: "completion",
-          evidenceRef: await fixture.evidence("Review the new filesystem evidence"),
-        }),
+      fixture.checkpoint.execute("fresh-completion-review", {
+        phase: "completion",
+        evidenceRef: await fixture.evidence("Review the new filesystem evidence"),
       }),
     ).resolves.toMatchObject({
       isError: false,
-      details: { xdev: { inner: { decision: "approve" } } },
+      details: { decision: "approve" },
     });
     expect(await fixture.stop()).toBeUndefined();
     expect(fixture.requests).toHaveLength(2);
@@ -438,12 +408,12 @@ test("xd completion approval survives its outer write result but fresh filesyste
   }
 });
 
-test("xd completion reviews the newest actual write despite oversized input and accumulated evidence", async () => {
+test("native completion reviews the newest actual write despite oversized input and accumulated evidence", async () => {
   const steps = ["Write prior evidence", "Write the current result", "Review filesystem evidence"];
   const latestContent = 'Current result: "verified" \\ \t日本語\n'.repeat(1_500);
   let latestPath = "";
   let latestOutput = "";
-  const fixture = await xdCheckpointFixture(
+  const fixture = await checkpointFixture(
     { min: 1, max: 2 },
     async (request) => {
       expect(request.evidence.length).toBeLessThanOrEqual(24_000);
@@ -473,16 +443,13 @@ test("xd completion reviews the newest actual write despite oversized input and 
       fixture.todo.execute("stage-evidence-plan", { op: "init", items: steps }),
     ).rejects.toThrow("Substantial plan");
     await expect(
-      fixture.write.execute("approve-evidence-plan", {
-        path: "xd://architect_checkpoint",
-        content: JSON.stringify({
-          phase: "plan",
-          evidenceRef: await fixture.evidence("Review the staged evidence plan"),
-        }),
+      fixture.checkpoint.execute("approve-evidence-plan", {
+        phase: "plan",
+        evidenceRef: await fixture.evidence("Review the staged evidence plan"),
       }),
     ).resolves.toMatchObject({
       isError: false,
-      details: { xdev: { inner: { decision: "approve" } } },
+      details: { decision: "approve" },
     });
     const recorded = await fixture.todo.execute("record-evidence-plan", {
       op: "init",
@@ -508,18 +475,15 @@ test("xd completion reviews the newest actual write despite oversized input and 
       .join("\n");
     expect(await fs.readFile(latestPath, "utf8")).toBe(latestContent);
     await expect(
-      fixture.write.execute("review-latest-filesystem-evidence", {
-        path: "xd://architect_checkpoint",
-        content: JSON.stringify({
-          phase: "completion",
-          evidenceRef: await fixture.evidence(
-            "Review the current successful filesystem write and its observed result. ".repeat(100),
-          ),
-        }),
+      fixture.checkpoint.execute("review-latest-filesystem-evidence", {
+        phase: "completion",
+        evidenceRef: await fixture.evidence(
+          "Review the current successful filesystem write and its observed result. ".repeat(100),
+        ),
       }),
     ).resolves.toMatchObject({
       isError: false,
-      details: { xdev: { tool: "architect_checkpoint", inner: { decision: "approve" } } },
+      details: { decision: "approve" },
     });
     expect(fixture.requests.map((request) => request.phase)).toEqual(["plan", "completion"]);
     expect(await fixture.stop()).toBeUndefined();
@@ -530,7 +494,7 @@ test("xd completion reviews the newest actual write despite oversized input and 
   }
 });
 
-test("xd completion retains the beginning and final status of a real SDK read result", async () => {
+test("native completion retains the beginning and final status of a real SDK read result", async () => {
   const report = [
     "Filesystem verification report: current-result",
     ...Array.from({ length: 100 }, (_, index) => `Checked item ${index}: ${"detail ".repeat(15)}`),
@@ -538,7 +502,7 @@ test("xd completion retains the beginning and final status of a real SDK read re
   ].join("\n");
   let reportPath = "";
   let observedOutput = "";
-  const fixture = await xdCheckpointFixture({ min: 1, max: 1 }, async (request) => {
+  const fixture = await checkpointFixture({ min: 1, max: 1 }, async (request) => {
     expect(request.phase).toBe("completion");
     expect(request.evidence.length).toBeLessThanOrEqual(24_000);
     const snapshot = JSON.parse(request.evidence);
@@ -580,18 +544,15 @@ test("xd completion retains the beginning and final status of a real SDK read re
     expect(observedOutput).toContain("Filesystem verification report: current-result");
     expect(observedOutput).toContain("Final filesystem verification status: PASS current-result");
     await expect(
-      fixture.write.execute("review-final-read-status", {
-        path: "xd://architect_checkpoint",
-        content: JSON.stringify({
-          phase: "completion",
-          evidenceRef: await fixture.evidence(
-            "Review the actual report including its final verification status",
-          ),
-        }),
+      fixture.checkpoint.execute("review-final-read-status", {
+        phase: "completion",
+        evidenceRef: await fixture.evidence(
+          "Review the actual report including its final verification status",
+        ),
       }),
     ).resolves.toMatchObject({
       isError: false,
-      details: { xdev: { tool: "architect_checkpoint", inner: { decision: "approve" } } },
+      details: { decision: "approve" },
     });
     expect(fixture.requests).toHaveLength(1);
     expect(await fixture.stop()).toBeUndefined();
@@ -602,7 +563,7 @@ test("xd completion retains the beginning and final status of a real SDK read re
   }
 });
 
-test("xd slow explicit plan checkpoint approves beyond timeout and hook budgets before releasing staged execution", async () => {
+test("slow native plan checkpoint approves beyond the stop hook budget before releasing staged execution", async () => {
   const { promise: started, resolve: markStarted } = Promise.withResolvers<void>();
   let cancelProvider = () => {};
   let providerAborted = false;
@@ -635,7 +596,7 @@ test("xd slow explicit plan checkpoint approves beyond timeout and hook budgets 
     return promise;
   };
   // Load and initialize real SDK hooks before replacing the clock; keep production defaults.
-  const fixture = await xdCheckpointFixture(undefined, slowReviewer);
+  const fixture = await checkpointFixture(undefined, slowReviewer);
   const steps = ["Implement slow fixture", "Cover slow fixture", "Record slow fixture evidence"];
   const file = path.join(fixture.cwd, "slow-result.txt");
   let checkpoint: Promise<unknown> | undefined;
@@ -652,13 +613,10 @@ test("xd slow explicit plan checkpoint approves beyond timeout and hook budgets 
     ).rejects.toThrow("Pending plan is not approved");
     jest.useFakeTimers();
     let settled = false;
-    checkpoint = fixture.write.execute("slow-plan-review", {
-      path: "xd://architect_checkpoint",
-      content: JSON.stringify({
-        phase: "plan",
-        evidenceRef: await fixture.evidence("Independent review of the staged slow fixture plan"),
-        steps,
-      }),
+    checkpoint = fixture.checkpoint.execute("slow-plan-review", {
+      phase: "plan",
+      evidenceRef: await fixture.evidence("Independent review of the staged slow fixture plan"),
+      steps,
     });
     void checkpoint.then(
       () => {
@@ -680,12 +638,7 @@ test("xd slow explicit plan checkpoint approves beyond timeout and hook budgets 
     jest.advanceTimersByTime(10_001);
     await expect(checkpoint).resolves.toMatchObject({
       isError: false,
-      details: {
-        xdev: {
-          tool: "architect_checkpoint",
-          inner: { decision: "approve", summary: "Independent slow fixture review approved" },
-        },
-      },
+      details: { decision: "approve", summary: "Independent slow fixture review approved" },
     });
     expect(providerAborted).toBe(false);
     expect(fixture.requests).toHaveLength(1);
@@ -708,25 +661,28 @@ test("xd slow explicit plan checkpoint approves beyond timeout and hook budgets 
 });
 
 test.each([
-  { scenario: "unknown xd device remains plan-gated", destination: "xd://unknown_device" },
+  { scenario: "spill writes remain plan-gated", destination: "local://0.log" },
+  { scenario: "other scratch writes remain plan-gated", destination: "local://plan.md" },
   {
-    scenario: "checkpoint name suffix remains plan-gated",
-    destination: "xd://architect_checkpoint_extra",
+    scenario: "review path suffix remains plan-gated",
+    destination: "local://architect-review/plan.md:raw",
   },
   {
-    scenario: "checkpoint subpath remains plan-gated",
-    destination: "xd://architect_checkpoint/extra",
+    scenario: "review subpath remains plan-gated",
+    destination: "local://architect-review/sub/plan.md",
   },
-  { scenario: "status name suffix remains plan-gated", destination: "xd://auto_status_extra" },
-  { scenario: "status subpath remains plan-gated", destination: "xd://auto_status/extra" },
+  {
+    scenario: "review traversal remains plan-gated",
+    destination: "local://architect-review/../plan.md",
+  },
 ])("$scenario", async ({ destination }) => {
-  const fixture = await xdCheckpointFixture();
+  const fixture = await checkpointFixture();
   try {
     await expect(
       fixture.todo.execute("stage-plan", { op: "init", items: ["Inspect", "Implement", "Test"] }),
     ).rejects.toThrow("Substantial plan");
     await expect(
-      fixture.write.execute("noncanonical-device", { path: destination, content: "{}" }),
+      fixture.write.execute("noncanonical-review", { path: destination, content: "{}" }),
     ).rejects.toThrow("Pending plan");
     expect(fixture.requests).toHaveLength(0);
     expect(fixture.phases()).toEqual([]);
@@ -735,24 +691,20 @@ test.each([
   }
 });
 
-test("native and xd status remain read-only through pending plans, approval, and bounded stop exhaustion", async () => {
-  const fixture = await xdCheckpointFixture({ min: 1, max: 2 });
-  const checkStatus = async (id: string) => {
-    const native = await fixture.status.execute(`native-${id}`, {});
-    const remote = await fixture.write.execute(`xd-${id}`, {
-      path: "xd://auto_status",
-      content: "{}",
-    });
-    expect(native.isError).not.toBe(true);
-    expect(remote.isError).not.toBe(true);
-    expect(remote.content).toEqual(native.content);
-    expect(remote.details).toMatchObject({ xdev: { tool: "auto_status" } });
+test("native status remains read-only through pending plans, approval, and bounded stop exhaustion", async () => {
+  const fixture = await checkpointFixture({ min: 1, max: 2 });
+  const checkStatus = async (id: string, completionApproved: boolean) => {
+    const status = await fixture.status.execute(id, {});
+    expect(status.isError).not.toBe(true);
+    const content = status.content[0];
+    if (content.type !== "text") throw new Error("Missing status");
+    expect(JSON.parse(content.text).architect.completionApproved).toBe(completionApproved);
   };
   try {
     await expect(
       fixture.todo.execute("stage-plan", { op: "init", items: ["Inspect", "Implement", "Test"] }),
     ).rejects.toThrow("Substantial plan");
-    await checkStatus("pending-plan");
+    await checkStatus("pending-plan", false);
     expect(fixture.requests).toHaveLength(0);
     await expect(
       fixture.checkpoint.execute("approve-plan", {
@@ -766,7 +718,7 @@ test("native and xd status remain read-only through pending plans, approval, and
         evidenceRef: await fixture.evidence("Review current fixture evidence"),
       }),
     ).resolves.toMatchObject({ isError: false });
-    await checkStatus("approved-completion");
+    await checkStatus("approved-completion", true);
     expect(await fixture.stop()).toBeUndefined();
     expect(fixture.requests).toHaveLength(2);
 
@@ -784,7 +736,7 @@ test("native and xd status remain read-only through pending plans, approval, and
     expect(fixture.requests).toHaveLength(2);
     expect(fixture.notices()).toBe(1);
     expect(fixture.aborts()).toBe(1);
-    await checkStatus("stopped-request");
+    await checkStatus("stopped-request", false);
     await expect(
       fixture.write.execute("stopped-file", {
         path: path.join(fixture.cwd, "denied.txt"),
@@ -800,9 +752,9 @@ test("native and xd status remain read-only through pending plans, approval, and
   }
 });
 
-test("xd checkpoint failures do not become ordinary repeated tool failures", async () => {
+test("native checkpoint failures do not become ordinary repeated tool failures", async () => {
   let rounds = 0;
-  const fixture = await xdCheckpointFixture({ min: 1, max: 3 }, async () => {
+  const fixture = await checkpointFixture({ min: 1, max: 3 }, async () => {
     rounds++;
     return rounds < 3
       ? { decision: "revise", summary: "Missing verification", issues: ["Verify the change"] }
@@ -812,16 +764,13 @@ test("xd checkpoint failures do not become ordinary repeated tool failures", asy
     // Distinct review artifacts bypass the evidence cache without an ordinary tool result between reviews.
     for (const id of ["first-review", "second-review"])
       await expect(
-        fixture.write.execute(id, {
-          path: "xd://architect_checkpoint",
-          content: JSON.stringify({
-            phase: "completion",
-            evidenceRef: await fixture.evidence(`Review current evidence independently (${id})`),
-          }),
+        fixture.checkpoint.execute(id, {
+          phase: "completion",
+          evidenceRef: await fixture.evidence(`Review current evidence independently (${id})`),
         }),
       ).resolves.toMatchObject({
         isError: true,
-        details: { xdev: { inner: { decision: "revise" } } },
+        details: { decision: "revise" },
       });
     expect(fixture.requests).toHaveLength(2);
     expect(fixture.aborts()).toBe(0);
@@ -833,12 +782,9 @@ test("xd checkpoint failures do not become ordinary repeated tool failures", asy
     expect(result.isError).not.toBe(true);
     expect(await Bun.file(file).text()).toBe("Verified fixture evidence\n");
     await expect(
-      fixture.write.execute("approved-review", {
-        path: "xd://architect_checkpoint",
-        content: JSON.stringify({
-          phase: "completion",
-          evidenceRef: await fixture.evidence("Review the new verification"),
-        }),
+      fixture.checkpoint.execute("approved-review", {
+        phase: "completion",
+        evidenceRef: await fixture.evidence("Review the new verification"),
       }),
     ).resolves.toMatchObject({ isError: false });
     expect(fixture.requests.map((request) => request.phase)).toEqual([
@@ -856,7 +802,7 @@ test("xd checkpoint failures do not become ordinary repeated tool failures", asy
 test("ordinary stop returns a continuation without invoking or waiting on the provider", async () => {
   const provider = Promise.withResolvers<Verdict>();
   const invoked = Promise.withResolvers<never>();
-  const fixture = await xdCheckpointFixture(undefined, async () => {
+  const fixture = await checkpointFixture(undefined, async () => {
     invoked.reject(new Error("Ordinary stop invoked provider work"));
     return provider.promise;
   });
@@ -881,121 +827,114 @@ const canonicalSteps = [
   "Validate artifacts",
 ];
 
-for (const transport of ["native", "xd"] as const)
-  test(`${transport} plan revision must repair canonical steps, not only review prose`, async () => {
-    const original = [
-      "Implement the prepared change",
-      "Verify implementation and review the results",
-      "5.2 Reconcile requirements, retain verification evidence, deliver the product PR and commit/push planning separately",
-    ];
-    const corrected = [
-      ...original.slice(0, 2),
-      "5.2 Reconcile requirements and retain verification evidence. Commit/push/PR delivery and planning-Git publication are blocked pending separate user authorization; keep those portions pending and do not mark 5.2 complete",
-    ];
-    const f = await xdCheckpointFixture(
-      { min: 1, max: 3 },
-      async ({ canonicalPlan }) =>
-        canonicalPlan[2] === corrected[2]
-          ? { decision: "approve", summary: "Authorized scope is explicit", issues: [] }
-          : {
-              decision: "revise",
-              summary: "The review body defers publication, but canonical step 5.2 does not",
-              issues: ["Mark only the unauthorized portions of 5.2 blocked pending authorization"],
-            },
-      "Resume implementation, verification and review only; publication needs separate authorization",
-    );
-    try {
-      const checkpoint = async (id: string, body: string, steps?: string[]) => {
-        const params = {
-          phase: "plan" as const,
-          evidenceRef: await f.evidence(body),
-          ...(steps ? { steps } : {}),
-        };
-        const result =
-          transport === "native"
-            ? await f.checkpoint.execute(id, params)
-            : await f.write.execute(id, {
-                path: "xd://architect_checkpoint",
-                content: JSON.stringify(params),
-              });
-        const content = result.content[0];
-        if (content.type !== "text") throw new Error("Missing checkpoint result");
-        return { isError: result.isError, ...JSON.parse(content.text) };
+test("native plan revision must repair canonical steps, not only review prose, before execution", async () => {
+  const original = [
+    "Implement the prepared change",
+    "Verify implementation and review the results",
+    "5.2 Reconcile requirements, retain verification evidence, deliver the product PR and commit/push planning separately",
+  ];
+  const corrected = [
+    ...original.slice(0, 2),
+    "5.2 Reconcile requirements and retain verification evidence. Commit/push/PR delivery and planning-Git publication are blocked pending separate user authorization; keep those portions pending and do not mark 5.2 complete",
+  ];
+  const f = await checkpointFixture(
+    { min: 1, max: 3 },
+    async ({ canonicalPlan }) =>
+      canonicalPlan[2] === corrected[2]
+        ? { decision: "approve", summary: "Authorized scope is explicit", issues: [] }
+        : {
+            decision: "revise",
+            summary: "The review body defers publication, but canonical step 5.2 does not",
+            issues: ["Mark only the unauthorized portions of 5.2 blocked pending authorization"],
+          },
+    "Resume implementation, verification and review only; publication needs separate authorization",
+  );
+  try {
+    const checkpoint = async (id: string, body: string, steps?: string[]) => {
+      const params = {
+        phase: "plan" as const,
+        evidenceRef: await f.evidence(body),
+        ...(steps ? { steps } : {}),
       };
-      const first = await checkpoint(
-        "initial-plan",
-        "Review implementation and verification",
-        original,
-      );
-      expect(first).toMatchObject({
-        isError: true,
-        decision: "revise",
-        review: { status: "provider_verdict", charged: true, attempt: 1 },
-        plan: { pending: { steps: original, approved: false }, approved: null },
-      });
-      expect(first.next).toContain("full corrected steps array");
-      expect(first.next).toContain("editing only the review body does not replace");
-      expect(first.next).toContain("Keep authorized work executable");
-      const body =
-        "Implement and verify. Publication is deferred pending separate user authorization";
-      const proseOnly = await checkpoint("prose-only-repair", body);
-      expect(proseOnly).toMatchObject({
-        isError: true,
-        decision: "revise",
-        review: { status: "provider_verdict", charged: true, attempt: 2 },
-        plan: { pending: { id: first.plan.pending.id, steps: original, approved: false } },
-      });
-      await expect(
-        f.write.execute("still-gated", {
-          path: path.join(f.cwd, "implementation.md"),
-          content: "Not yet admitted",
-        }),
-      ).rejects.toThrow("Pending plan");
-      expect(await Bun.file(path.join(f.cwd, "implementation.md")).exists()).toBe(false);
-
-      const repaired = await checkpoint("canonical-repair", body, corrected);
-      expect(repaired).toMatchObject({
-        isError: false,
-        decision: "approve",
-        review: { status: "provider_verdict", charged: true, attempt: 3 },
-        plan: { pending: { steps: corrected, approved: true }, approved: { steps: corrected } },
-      });
-      expect(repaired.plan.pending.id).not.toBe(first.plan.pending.id);
-      expect(f.requests.map((request) => request.canonicalPlan)).toEqual([
-        original,
-        original,
-        corrected,
-      ]);
-      expect(f.requests[1].material.content).toBe(body);
-      expect(f.requests[2].material.content).toBe(body);
-      expect(f.aborts()).toBe(0);
-      await f.todo.execute("register-repaired", {
-        op: "init",
-        items: repaired.plan.approved.steps,
-      });
-      await f.write.execute("authorized-part", {
+      const result = await f.checkpoint.execute(id, params);
+      const content = result.content[0];
+      if (content.type !== "text") throw new Error("Missing checkpoint result");
+      return { isError: result.isError, ...JSON.parse(content.text) };
+    };
+    const first = await checkpoint(
+      "initial-plan",
+      "Review implementation and verification",
+      original,
+    );
+    expect(first).toMatchObject({
+      isError: true,
+      decision: "revise",
+      review: { status: "provider_verdict", charged: true, attempt: 1 },
+      plan: { pending: { steps: original, approved: false }, approved: null },
+    });
+    expect(first.next).toContain("full corrected steps array");
+    expect(first.next).toContain("editing only the review body does not replace");
+    expect(first.next).toContain("Keep authorized work executable");
+    const body =
+      "Implement and verify. Publication is deferred pending separate user authorization";
+    const proseOnly = await checkpoint("prose-only-repair", body);
+    expect(proseOnly).toMatchObject({
+      isError: true,
+      decision: "revise",
+      review: { status: "provider_verdict", charged: true, attempt: 2 },
+      plan: { pending: { id: first.plan.pending.id, steps: original, approved: false } },
+    });
+    await expect(
+      f.write.execute("still-gated", {
         path: path.join(f.cwd, "implementation.md"),
-        content: "Authorized implementation evidence",
-      });
-      expect(await Bun.file(path.join(f.cwd, "implementation.md")).text()).toBe(
-        "Authorized implementation evidence",
-      );
-      expect(f.phases().flatMap((phase) => phase.tasks)[2]).toMatchObject({
-        content: corrected[2],
-        status: "pending",
-      });
-      const status = await f.status.execute("no-spurious-recovery", {});
-      const content = status.content[0];
-      if (content.type !== "text") throw new Error("Missing status");
-      expect(JSON.parse(content.text).architect.pendingRecovery).toBe(false);
-      expect(f.requests).toHaveLength(3);
-    } finally {
-      await f.close();
-    }
-  });
+        content: "Not yet admitted",
+      }),
+    ).rejects.toThrow("Pending plan");
+    expect(await Bun.file(path.join(f.cwd, "implementation.md")).exists()).toBe(false);
+
+    const repaired = await checkpoint("canonical-repair", body, corrected);
+    expect(repaired).toMatchObject({
+      isError: false,
+      decision: "approve",
+      review: { status: "provider_verdict", charged: true, attempt: 3 },
+      plan: { pending: { steps: corrected, approved: true }, approved: { steps: corrected } },
+    });
+    expect(repaired.plan.pending.id).not.toBe(first.plan.pending.id);
+    expect(f.requests.map((request) => request.canonicalPlan)).toEqual([
+      original,
+      original,
+      corrected,
+    ]);
+    expect(f.requests[1].material.content).toBe(body);
+    expect(f.requests[2].material.content).toBe(body);
+    expect(f.aborts()).toBe(0);
+    await f.todo.execute("register-repaired", {
+      op: "init",
+      items: repaired.plan.approved.steps,
+    });
+    await f.write.execute("authorized-part", {
+      path: path.join(f.cwd, "implementation.md"),
+      content: "Authorized implementation evidence",
+    });
+    expect(await Bun.file(path.join(f.cwd, "implementation.md")).text()).toBe(
+      "Authorized implementation evidence",
+    );
+    expect(f.phases().flatMap((phase) => phase.tasks)[2]).toMatchObject({
+      content: corrected[2],
+      status: "pending",
+    });
+    const status = await f.status.execute("no-spurious-recovery", {});
+    const content = status.content[0];
+    if (content.type !== "text") throw new Error("Missing status");
+    expect(JSON.parse(content.text).architect.pendingRecovery).toBe(false);
+    expect(f.requests).toHaveLength(3);
+  } finally {
+    await f.close();
+  }
+});
 
 test("real host returns canonical plan identity, explains punctuation mismatch and restores approved todo", async () => {
-  const f = await xdCheckpointFixture();
+  const f = await checkpointFixture();
   try {
     const result = await f.checkpoint.execute("approve-canonical", {
       phase: "plan",
@@ -1033,7 +972,7 @@ test("real host returns canonical plan identity, explains punctuation mismatch a
 });
 
 test("real host rejects prose-only and empty replacement plans without charging or clearing a gate", async () => {
-  const f = await xdCheckpointFixture();
+  const f = await checkpointFixture();
   try {
     expect(
       await f.checkpoint.execute("prose-only", {
@@ -1080,7 +1019,7 @@ test("real host rejects prose-only and empty replacement plans without charging 
 
 for (const todoFirst of [true, false])
   test(`host batch admission remains order-dependent; sequential canonical registration is required (${todoFirst})`, async () => {
-    const f = await xdCheckpointFixture();
+    const f = await checkpointFixture();
     try {
       await f.checkpoint.execute("approve", {
         phase: "plan",
@@ -1114,7 +1053,7 @@ test.each([
   "recovery",
   "completion",
 ] as const)("terminal %s stops once without futile continuations", async (phase) => {
-  const f = await xdCheckpointFixture({ min: 1, max: 2 }, async () => ({
+  const f = await checkpointFixture({ min: 1, max: 2 }, async () => ({
     decision: "blocked",
     summary: "Unresolved fixture blocker",
     issues: ["Need evidence"],
@@ -1148,7 +1087,7 @@ test.each([
   "completion",
 ] as const)("cancelled final %s attempt is terminal without another provider call", async (phase) => {
   let controller: AbortController;
-  const f = await xdCheckpointFixture({ min: 1, max: 2 }, async () => {
+  const f = await checkpointFixture({ min: 1, max: 2 }, async () => {
     queueMicrotask(() => controller.abort(new Error("Fixture cancellation")));
     return new Promise<Verdict>(() => {});
   });
@@ -1177,7 +1116,7 @@ test.each([
 });
 
 test("last-round approvals remain usable across all three phases", async () => {
-  const f = await xdCheckpointFixture({ min: 1, max: 1 });
+  const f = await checkpointFixture({ min: 1, max: 1 });
   try {
     await f.checkpoint.execute("plan", {
       phase: "plan",
@@ -1204,7 +1143,7 @@ test("last-round approvals remain usable across all three phases", async () => {
 });
 
 test("below-budget blocked recovery remains retriable", async () => {
-  const f = await xdCheckpointFixture({ min: 1, max: 2 }, async (request) =>
+  const f = await checkpointFixture({ min: 1, max: 2 }, async (request) =>
     request.material.content.includes("Additional evidence")
       ? { decision: "approve", summary: "Reviewed", issues: [] }
       : { decision: "blocked", summary: "Need evidence", issues: ["Inspect"] },
@@ -1233,7 +1172,7 @@ test("below-budget blocked recovery remains retriable", async () => {
 test("new denial on final in-flight plan review is terminal stale evidence", async () => {
   const deferred = Promise.withResolvers<Verdict>();
   const started = Promise.withResolvers<void>();
-  const f = await xdCheckpointFixture({ min: 1, max: 1 }, async () => {
+  const f = await checkpointFixture({ min: 1, max: 1 }, async () => {
     started.resolve();
     return deferred.promise;
   });
@@ -1262,19 +1201,16 @@ test("new denial on final in-flight plan review is terminal stale evidence", asy
 });
 
 test("structured blocked checkpoint ends an honest report without reviewing or claiming completion", async () => {
-  const f = await xdCheckpointFixture();
+  const f = await checkpointFixture();
   try {
     await f.checkpoint.execute("prior-approval", {
       phase: "completion",
       evidenceRef: await f.evidence("Prior evidence"),
     });
     expect(
-      await f.write.execute("honest-blocker", {
-        path: "xd://architect_checkpoint",
-        content: JSON.stringify({
-          phase: "blocked",
-          evidenceRef: await f.evidence("Operator authorization is missing"),
-        }),
+      await f.checkpoint.execute("honest-blocker", {
+        phase: "blocked",
+        evidenceRef: await f.evidence("Operator authorization is missing"),
       }),
     ).toMatchObject({ isError: true });
     expect(await f.stop()).toBeUndefined();
@@ -1294,7 +1230,7 @@ test("structured blocked checkpoint ends an honest report without reviewing or c
 test("final allowed review is not terminal while it is still in flight", async () => {
   const deferred = Promise.withResolvers<Verdict>();
   const started = Promise.withResolvers<void>();
-  const f = await xdCheckpointFixture({ min: 1, max: 1 }, async () => {
+  const f = await checkpointFixture({ min: 1, max: 1 }, async () => {
     started.resolve();
     return deferred.promise;
   });
@@ -1321,7 +1257,7 @@ test("final allowed review is not terminal while it is still in flight", async (
 });
 
 test("stale ordinary continuation cannot restart a terminal request without genuine user input", async () => {
-  const f = await xdCheckpointFixture();
+  const f = await checkpointFixture();
   try {
     const queued = await f.stop();
     expect(queued?.continue).toBe(true);

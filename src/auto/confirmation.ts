@@ -1,125 +1,129 @@
-import type { ExtensionAPI, ExtensionUIContext } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionUIContext } from "@oh-my-pi/pi-coding-agent";
+import { type CanvasProps, type UiHandlers, UiNode, signal } from "@oh-my-pi/pi-tui";
+import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
+import { padTo, replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
 
-type CustomFactory = Parameters<ExtensionUIContext["custom"]>[0];
-type CustomArguments = Parameters<CustomFactory>;
-type ConfirmationFactory = (
-  tui: CustomArguments[0],
-  theme: CustomArguments[1],
-  keybindings: CustomArguments[2],
-  done: (result: boolean) => void,
-) => ReturnType<CustomFactory>;
-type Host = Pick<ExtensionAPI["pi"], "Text">;
+const title = "Start bounded Rasen Auto?";
 
-export const autoConfirmationTitle = "Start bounded Rasen Auto?";
-
-export function autoConfirmationMessage(change: string, guidance: string): string {
+function autoConfirmationMessage(change: string, guidance: string): string {
   return `Work toward the requested outcome for change ${change} by selecting applicable existing Rasen skills with native OMP execution and normal approvals? At action boundaries, bounded change facts, native work history, and tool evidence will be sent to TypeSafe Jev together with a separately bounded catalog containing the exact available skill names, descriptions, and selection criteria. Jev selects the actual next skill or control outcome; an optional architect-role fallback receives the same evidence and catalog. No configured pipeline or auto-run.json is required. Additional instructions and the rendered brief will be retained in the main run and architect request evidence. Do not include secrets or unauthorized data in guidance, evidence, or skill descriptions. Selecting a skill does not grant publishing, merging, deployment, deletion, archive, or expanded permissions; required approvals still apply.${guidance ? `\n\nAdditional guidance (frozen for this run):\n${guidance}` : ""}`;
 }
 
-/**
- * Keep the disclosure/guidance out of the native selector's title/subtitle path.
- * Text wraps the complete literal body first, preserving its paragraph breaks;
- * only then do we add one border to every physical row. Do not normalize the
- * source text, render its Markdown, or feed these display rows back into Auto.
- */
-export function createAutoConfirmation({ Text }: Host, message: string): ConfirmationFactory {
-  return (tui, theme, keybindings, done) => {
-    const title = new Text(theme.bold(autoConfirmationTitle), 0, 0);
-    const body = new Text(message, 0, 0);
-    const choices = new Text("", 0, 0);
-    const hint = (action: Parameters<typeof keybindings.getKeys>[0]) =>
-      keybindings.getKeys(action).join("/");
-    const help = new Text(
-      `${hint("tui.select.up")}/${hint("tui.select.down")} choose; ${hint("tui.select.confirm")} confirm; ${hint("tui.select.cancel")} cancel; ${hint("tui.select.pageUp")}/${hint("tui.select.pageDown")} scroll`,
-      0,
-      0,
-    );
-    let approved = true;
-    let closed = false;
-    let offset = 0;
-    let pageSize = 1;
-    let lastOffset = 0;
-    const finish = (result: boolean) => {
-      if (closed) return;
-      closed = true;
-      done(result);
-    };
-    // Render-only is intentional: OMP's native backend carries this as a `rows`
-    // node instead of reinterpreting the multiline body as a picker subtitle.
-    return {
-      render(width) {
-        const columns = Math.max(0, Math.floor(width));
-        const framed = columns >= 5;
-        const inner = Math.max(1, columns - (framed ? 4 : 0));
-        choices.setText(approved ? "> Yes\n  No" : "  Yes\n> No");
-        const heading = title.render(inner);
-        const controls = [...choices.render(inner), ...help.render(inner)];
-        const lines = body.render(inner);
-        // Reserve the title, choices, help, borders and scroll-position row.
-        pageSize = Math.max(1, tui.terminal.rows - heading.length - controls.length - 5);
-        lastOffset = Math.max(0, lines.length - pageSize);
-        offset = Math.min(offset, lastOffset);
-        const position = new Text(
-          lastOffset > 0
-            ? `[${offset + 1}-${Math.min(lines.length, offset + pageSize)} / ${lines.length}]`
-            : "",
-          0,
-          0,
-        );
-        const rows = [
-          ...heading,
-          ...lines.slice(offset, offset + pageSize),
-          ...position.render(inner),
-          ...controls,
-        ];
-        if (!framed) return rows;
-        const box = theme.boxRound;
-        const border = (text: string) => theme.fg("border", text);
-        return [
-          border(box.topLeft + box.horizontal.repeat(columns - 2) + box.topRight),
-          ...rows.map((line) => `${border(box.vertical)} ${line} ${border(box.vertical)}`),
-          border(box.bottomLeft + box.horizontal.repeat(columns - 2) + box.bottomRight),
-        ];
-      },
-      handleInput(data) {
-        if (closed) return;
-        if (keybindings.matches(data, "tui.select.cancel")) finish(false);
-        else if (keybindings.matches(data, "tui.select.confirm")) finish(approved);
-        else if (keybindings.matches(data, "tui.select.up")) approved = true;
-        else if (keybindings.matches(data, "tui.select.down")) approved = false;
-        else if (keybindings.matches(data, "tui.select.pageUp"))
-          offset = Math.max(0, offset - pageSize);
-        else if (keybindings.matches(data, "tui.select.pageDown"))
-          offset = Math.min(lastOffset, offset + pageSize);
-        else return;
-        if (!closed) tui.requestRender();
-      },
-      invalidate() {
-        for (const text of [title, body, choices, help]) text.invalidate();
-      },
-      dispose() {
-        closed = true;
-      },
-    };
-  };
-}
-
 export async function confirmAutoStart(
-  host: Host,
   ui: Pick<ExtensionUIContext, "custom">,
   change: string,
   guidance: string,
-  signal: AbortSignal,
+  abort: AbortSignal,
 ): Promise<boolean> {
-  if (signal.aborted) return false;
+  if (abort.aborted) return false;
   try {
     const result = await ui.custom<boolean>(
-      createAutoConfirmation(host, autoConfirmationMessage(change, guidance)),
-      { signal },
+      (host, theme, keybindings, done) => {
+        // Wrap the literal disclosure, not Markdown. Remove terminal controls from the
+        // display only; the original guidance remains unchanged for the run.
+        const message = replaceTabs(
+          stripEscapes(autoConfirmationMessage(change, guidance)),
+        ).replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, "");
+        const hint = (action: Parameters<typeof keybindings.keysFor>[0]) =>
+          keybindings.keysFor(action).join("/");
+        const help = `${hint("tui.select.up")}/${hint("tui.select.down")} choose; ${hint("tui.select.confirm")} confirm; ${hint("tui.select.cancel")} cancel; ${hint("tui.select.pageUp")}/${hint("tui.select.pageDown")} scroll`;
+        const yes = signal(true);
+        const offset = signal(0);
+        let closed = false;
+        let pageSize = 0;
+        let lastOffset = 0;
+        let measuredWidth = 0;
+        let heading: string[] = [];
+        let lines: string[] = [];
+        let hints: string[] = [];
+        const finish = (approved: boolean) => {
+          closed = true;
+          done(approved);
+        };
+
+        // The canvas gives both backends the same physical rows, including the
+        // wrapped body, fixed choices and a border that never cuts through text.
+        const view = new UiNode("canvas", {
+          paint(columns) {
+            const { rows } = host.size();
+            if (columns < 5 || rows < 4) {
+              pageSize = 0;
+              return wrap("Enlarge to review Auto", columns).slice(0, rows);
+            }
+            const framed = columns >= 9 && rows >= 7;
+            const inner = columns - (framed ? 4 : 0);
+            if (inner !== measuredWidth) {
+              measuredWidth = inner;
+              heading = wrap(theme.bold(title), inner);
+              lines = wrap(message, inner);
+              hints = wrap(help, inner);
+            }
+
+            const capacity = rows - (framed ? 2 : 0);
+            const headingSize = Math.min(heading.length, capacity - 3);
+            const available = capacity - headingSize - 2; // Always leave room for both choices.
+            const showHelp = available >= hints.length + 2;
+            const bodySize = available - (showHelp ? hints.length : 0);
+            const showPosition = lines.length > bodySize && bodySize > 1;
+            pageSize = bodySize - Number(showPosition);
+            lastOffset = Math.max(0, lines.length - pageSize);
+            const start = Math.min(offset(), lastOffset);
+            const end = Math.min(start + pageSize, lines.length);
+            const selected = yes();
+            const content = [
+              ...heading.slice(0, headingSize),
+              ...lines.slice(start, end),
+              ...(showPosition ? [padTo(`[${start + 1}-${end} / ${lines.length}]`, inner)] : []),
+              selected ? "> Yes" : "  Yes",
+              selected ? "  No" : "> No",
+              ...(showHelp ? hints : []),
+            ];
+            if (!framed) return content;
+            const box = theme.symbols.box;
+            const vertical = theme.fg("border", box.vertical);
+            const edge = box.horizontal.repeat(columns - 2);
+            return [
+              theme.fg("border", box.topLeft + edge + box.topRight),
+              ...content.map((line) => `${vertical} ${padTo(line, inner)} ${vertical}`),
+              theme.fg("border", box.bottomLeft + edge + box.bottomRight),
+            ];
+          },
+          onKey(key) {
+            if (
+              closed ||
+              view.disposed ||
+              abort.aborted ||
+              key.kind === "release" ||
+              key.afterPaste
+            )
+              return true;
+            if (keybindings.matches(key, "tui.select.cancel")) finish(false);
+            else if (keybindings.matches(key, "tui.select.confirm")) {
+              if (key.kind === "press" && pageSize > 0) finish(yes.peek());
+            } else if (keybindings.matches(key, "tui.select.up")) yes.set(true);
+            else if (keybindings.matches(key, "tui.select.down")) yes.set(false);
+            else {
+              const step = keybindings.matches(key, "tui.select.pageUp")
+                ? -pageSize
+                : keybindings.matches(key, "tui.select.pageDown")
+                  ? pageSize
+                  : 0;
+              if (step) {
+                const start = Math.min(offset.peek(), lastOffset);
+                offset.set(Math.max(0, Math.min(lastOffset, start + step)));
+              }
+            }
+            return true;
+          },
+          onPaste: () => true,
+        } satisfies CanvasProps & UiHandlers);
+        return view;
+      },
+      { signal: abort, overlay: true, fullscreen: true },
     );
-    return result === true && !signal.aborted;
+    return result === true && !abort.aborted;
   } catch (error) {
-    if (signal.aborted || (error instanceof Error && error.name === "AbortError")) return false;
+    if (abort.aborted || (error instanceof Error && error.name === "AbortError")) return false;
     throw error;
   }
 }

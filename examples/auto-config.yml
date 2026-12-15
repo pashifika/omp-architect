@@ -1,6 +1,4 @@
-# Auto preserves native OMP async settings; no async/background override is required.
-# Keep your existing async.enabled, bash.autoBackground.enabled and
-# eval.autoBackground.enabled choices. Auto observes native jobs and
-# /auto stop holds new scheduling while admitted work drains without cancellation.
+# OMP manages foreground and background execution. No override is required.
+# /auto stop prevents new work while admitted jobs finish without cancellation.
 # Configure Auto supervision in auto.json, not this native OMP settings file.
 {}

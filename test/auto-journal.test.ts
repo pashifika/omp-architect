@@ -19,7 +19,7 @@ const decision: AutoJournalDecision = {
   choice: "apply",
   criterion: "The approved plan has unfinished implementation tasks",
   confidence: 0.96,
-  evidenceRefs: ["artifact://1", "session://selected-change"],
+  evidenceRefs: ["local://1.log", "session://selected-change"],
 };
 const receipt = {
   toolCallId: "call-1",

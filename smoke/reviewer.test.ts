@@ -114,7 +114,7 @@ Preserve Unicode 界 and the final newline.
         phase: "completion",
         evidence: JSON.stringify({ request: "Review local fixture", recentToolEvidence: [] }),
         material: {
-          ref: "artifact://1",
+          ref: "local://1.log",
           sha256: digest(body),
           bytes: Buffer.byteLength(body, "utf8"),
           content: body,

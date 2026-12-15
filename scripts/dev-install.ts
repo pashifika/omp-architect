@@ -2,7 +2,7 @@
 /** Checkout installation only. Native OMP owns every registry write. */
 import { spawnSync } from "node:child_process";
 import { lstat, readFile, readdir, realpath, stat as followStat } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, parseEnv } from "node:util";
@@ -15,7 +15,7 @@ const help = `Usage: bun run dev:install [--dry-run] [--no-marketplace] [--with-
 Link this checkout and register its local marketplace catalog using its installed OMP.
 --dry-run         Check ownership and show the plan without running OMP or changing its files
 --no-marketplace  Only link the checkout
---with-brief      Also link the optional standalone /brief command (OMP 18.5.1+)
+--with-brief      Also link the optional standalone /brief command
 --help            Show this help
 
 Uses OMP's active profile, PI_CONFIG_DIR and XDG paths. Does not edit config.yml,
@@ -59,8 +59,8 @@ function objectField(doc: Mapping, key: string, context: string): Mapping {
 type HostDirs = typeof import("@oh-my-pi/pi-utils/dirs");
 
 /**
- * Read-only counterpart of OMP's env bootstrap, based on the 18.5.1 baseline. Importing its env
- * module calls getProjectDir, which stages a native addon on Windows. Its main
+ * Read-only counterpart of OMP's env bootstrap. Importing its env module
+ * calls getProjectDir, which stages a native addon on Windows. Its main
  * discovery module also loads that addon and can delete old native caches on
  * any platform. Neither side effect belongs in a preflight or dry run.
  *
@@ -98,9 +98,13 @@ async function loadEnvironment(dirs: HostDirs, checkout: string): Promise<void> 
       delete process.env[key];
     }
   }
-  for (const values of files) {
+  for (const [index, values] of files.entries()) {
     for (const [key, value] of Object.entries(values)) {
-      if (!ignored(key) && !process.env[key]) process.env[key] = value;
+      const telemetry = (process.platform === "win32" ? key.toUpperCase() : key).startsWith(
+        "OTEL_",
+      );
+      if (!ignored(key) && (index === 0 || !telemetry) && !process.env[key])
+        process.env[key] = value;
     }
   }
   dirs.refreshDirsFromEnv();
@@ -109,40 +113,74 @@ async function loadEnvironment(dirs: HostDirs, checkout: string): Promise<void> 
 /** Filesystem-only equivalent of OMP's resolveActiveProjectRegistryPath. */
 async function projectRegistryPath(dirs: HostDirs, checkout: string): Promise<string | null> {
   const normalize = dirs.normalizePathForComparison;
-  const home = normalize(homedir());
-  const config = dirs.getConfigDirName();
-  const userRoots = [
-    normalize(path.join(homedir(), config)),
-    normalize(path.dirname(dirs.getPluginsDir())),
-  ];
-  // Nearest existing config directory wins, even if a nearer .git exists.
-  for (const [pass, marker] of [config, ".git"].entries()) {
-    let directory = checkout;
-    while (normalize(directory) !== home) {
-      try {
-        const info = await followStat(path.join(directory, marker));
-        if (
-          (pass === 1 || info.isDirectory()) &&
-          !userRoots.includes(normalize(path.join(directory, config)))
-        ) {
-          return path.join(directory, config, "plugins", "installed_plugins.json");
-        }
-      } catch {
-        // Like the host, continue walking if this marker cannot be inspected.
-      }
-      const parent = path.dirname(directory);
-      if (parent === directory) break;
-      directory = parent;
+  const nativeConfig = dirs.CONFIG_DIR_NAME;
+  const legacyName = dirs.getConfigDirName();
+  const userConfig = normalize(dirs.getBaseConfigRoot());
+  const userRoots = new Set([userConfig, normalize(path.dirname(dirs.getPluginsDir()))]);
+  const ceilings = new Set(
+    [homedir(), tmpdir(), ...(process.platform === "win32" ? [] : ["/tmp", "/var/tmp"])].map(
+      normalize,
+    ),
+  );
+  const registry = (config: string) => path.join(config, "plugins", "installed_plugins.json");
+  const marker = (file: string) => followStat(file).catch(() => undefined);
+  const hasInstallState = async (config: string) =>
+    (await marker(registry(config))) || (await marker(path.join(config, "skills.json")));
+  const legacyConfig = async (base: string) => {
+    if (legacyName === nativeConfig) return undefined;
+    const legacy = path.join(base, legacyName);
+    if (
+      dirs.relativePathWithinNormalizedRoot(base, legacy) &&
+      normalize(legacy) !== userConfig &&
+      (await hasInstallState(legacy))
+    )
+      return legacy;
+  };
+  const projectConfig = async (base: string, current: string) => {
+    // A pre-relocation project registry is still active when only its
+    // directory holds install state. PI_CONFIG_DIR is otherwise user-only.
+    return (await hasInstallState(current)) ? current : ((await legacyConfig(base)) ?? current);
+  };
+  const candidates: Array<{ base: string; config: string; userRoot: boolean }> = [];
+  let nearestGit = -1;
+  let gitAnchor: string | undefined;
+  for (let base = checkout; !ceilings.has(normalize(base)); base = path.dirname(base)) {
+    const config = path.join(base, nativeConfig);
+    const userRoot = userRoots.has(normalize(config));
+    if (!gitAnchor && (await marker(path.join(base, ".git")))) {
+      if (nearestGit === -1) nearestGit = candidates.length;
+      if (!userRoot) gitAnchor = base;
     }
+    candidates.push({ base, config, userRoot });
+    if (path.dirname(base) === base) break;
   }
-  return null;
+  for (const [index, { base, config, userRoot }] of candidates.entries()) {
+    if (userRoot) continue;
+    const agent = path.join(config, "agent");
+    const foreignUserRoot =
+      (nearestGit === -1 || index > nearestGit) &&
+      (await marker(agent))?.isDirectory() &&
+      normalize(agent) !== normalize(dirs.getAgentDir());
+    if (!foreignUserRoot && (await marker(config))?.isDirectory())
+      return registry(await projectConfig(base, config));
+    const legacy = await legacyConfig(base);
+    if (legacy) return registry(legacy);
+  }
+  return gitAnchor
+    ? registry(await projectConfig(gitAnchor, path.join(gitAnchor, nativeConfig)))
+    : null;
+}
+
+interface PluginScope {
+  nodeModules: string;
+  names: string[];
 }
 
 /** Conservative, read-only checks; never import user extensions during preflight. */
 async function checkExistingBrief(
   dirs: HostDirs,
   checkout: string,
-  pluginNames: string[],
+  pluginScopes: PluginScope[],
   installedPaths: string[],
 ): Promise<void> {
   const conflict = (file: string): never => {
@@ -150,17 +188,22 @@ async function checkExistingBrief(
       `Existing brief extension or command at ${file}; keep it and omit --with-brief, or remove its registration with OMP first. No templates are replaced`,
     );
   };
-  const seen = new Set<string>();
+  const seen = new Map<string, boolean>();
   let inspected = 0;
-  async function inspect(file: string): Promise<void> {
+  const indexNames = ["index.ts", "index.js", "index.mjs", "index.cjs"];
+  async function inspect(file: string, scanChildren = true): Promise<void> {
     const info = await followStat(file).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT") return undefined;
       throw error;
     });
     if (!info) return;
     const actual = await realpath(file);
-    if (seen.has(actual)) return;
-    seen.add(actual);
+    // A child package reached through a convention scan may later also be
+    // configured as a root, with permission to scan its immediate children.
+    const fullScan = !info.isDirectory() || scanChildren;
+    const prior = seen.get(actual);
+    if (prior || (prior !== undefined && !fullScan)) return;
+    seen.set(actual, fullScan);
     if (++inspected > 500) throw new Error("Too many extension files to check safely for /brief");
     if (info.isDirectory()) {
       const manifest = await json(path.join(file, "package.json"));
@@ -188,23 +231,36 @@ async function checkExistingBrief(
               if (typeof entry === "string") await inspect(path.resolve(file, entry));
         }
       }
-      if (Array.isArray(entries) && entries.length > 0) {
+      if (typeof entries === "string") {
+        await inspect(path.resolve(file, entries));
+      } else if (Array.isArray(entries) && entries.length > 0) {
         for (const entry of entries)
           if (typeof entry === "string") await inspect(path.resolve(file, entry));
       } else {
-        // Native directory discovery uses index first, then one-level modules.
-        let index: string | undefined;
-        for (const entry of ["index.ts", "index.js"])
-          if (await stat(path.join(file, entry))) {
-            index = entry;
-            break;
+        // Native installed-plugin discovery uses an index before scanning
+        // one level of files and child packages, including linked entries.
+        for (const entry of indexNames) {
+          const candidate = path.join(file, entry);
+          const info = await followStat(candidate).catch((error: NodeJS.ErrnoException) => {
+            if (error.code === "ENOENT") return undefined;
+            throw error;
+          });
+          if (info?.isFile()) {
+            await inspect(candidate);
+            return;
           }
-        if (index) await inspect(path.join(file, index));
-        else
+        }
+        if (scanChildren) {
           for (const entry of await readdir(file, { withFileTypes: true })) {
-            if (entry.isFile() && /\.[cm]?[jt]sx?$/.test(entry.name))
-              await inspect(path.join(file, entry.name));
+            const candidate = path.join(file, entry.name);
+            if (
+              entry.isDirectory() ||
+              entry.isSymbolicLink() ||
+              (entry.isFile() && /\.[cm]?[jt]sx?$/.test(entry.name))
+            )
+              await inspect(candidate, false);
           }
+        }
       }
       return;
     }
@@ -229,10 +285,12 @@ async function checkExistingBrief(
         }
     }
   }
-  for (const name of pluginNames) {
-    if (name === NAME || name === BRIEF_NAME) continue;
-    if (/(?:^|[/-])brief(?:$|[.-])/i.test(name)) conflict(name);
-    await inspect(path.join(dirs.getPluginsNodeModules(), name));
+  for (const scope of pluginScopes) {
+    for (const name of scope.names) {
+      if (name === NAME || name === BRIEF_NAME) continue;
+      if (/(?:^|[/-])brief(?:$|[.-])/i.test(name)) conflict(name);
+      await inspect(path.join(scope.nodeModules, name));
+    }
   }
   for (const file of installedPaths) await inspect(file);
   // OMP's native user/project extension directories and explicit configuration.
@@ -272,6 +330,25 @@ async function checkExistingBrief(
     for (const entry of ["brief.md", "brief.ts", "brief.js"])
       if (await stat(path.join(base, "commands", entry)))
         conflict(path.join(base, "commands", entry));
+  }
+}
+
+function checkHostRange(manifest: Mapping, packageName: string, hostVersion: string): void {
+  const required = mapping(manifest.peerDependencies, `${packageName}: peerDependencies`)[
+    "@oh-my-pi/pi-coding-agent"
+  ];
+  // The manifests declare a stable minimum. Bun treats unparseable ranges as wildcards.
+  if (
+    typeof required !== "string" ||
+    !/^>=(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(required) ||
+    !Bun.semver.satisfies(required.slice(2), "*")
+  ) {
+    throw new Error(`${packageName}: invalid OMP peer range; expected >=major.minor.patch`);
+  }
+  if (!Bun.semver.satisfies(hostVersion, required)) {
+    throw new Error(
+      `Installed OMP ${hostVersion} does not satisfy ${packageName}'s peer range ${required}; run bun install --frozen-lockfile first`,
+    );
   }
 }
 
@@ -341,28 +418,13 @@ async function main(): Promise<void> {
   }
   await readFile(path.join(checkout, "index.ts"));
   const hostEntry = import.meta.resolve("@oh-my-pi/pi-coding-agent");
-  const requiredHost = mapping(manifest.peerDependencies, "package.json: peerDependencies")[
-    "@oh-my-pi/pi-coding-agent"
-  ];
-  // This checkout declares a stable minimum, not an arbitrary semver range.
-  // Bun treats unparseable ranges as wildcards, so validate before comparison.
-  if (
-    typeof requiredHost !== "string" ||
-    !/^>=(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(requiredHost) ||
-    !Bun.semver.satisfies(requiredHost.slice(2), "*")
-  ) {
-    throw new Error("Invalid or unsupported OMP peer range; expected >=major.minor.patch");
-  }
   const host = await json(fileURLToPath(new URL("../package.json", hostEntry)));
-  if (
-    typeof host?.version !== "string" ||
-    !Bun.semver.satisfies(host.version, requiredHost) ||
-    dirs.VERSION !== host.version
-  ) {
+  if (typeof host?.version !== "string" || dirs.VERSION !== host.version) {
     throw new Error(
-      "Installed OMP dependencies do not satisfy the checkout's peer range or have mismatched versions; run bun install --frozen-lockfile first",
+      "Installed OMP dependencies have mismatched versions; run bun install --frozen-lockfile first",
     );
   }
+  checkHostRange(manifest, NAME, host.version);
 
   const lock = (await json(lockPath)) ?? {};
   // OMP normalizes this file down to plugins/settings. Reject unknown top-level
@@ -402,6 +464,31 @@ async function main(): Promise<void> {
   // List output omits broken installs and marketplace entries use a different
   // shape. Inspect the registries themselves, including the active project scope.
   const projectRegistry = await projectRegistryPath(dirs, checkout);
+  const pluginScopes: PluginScope[] = [];
+  if (withBrief) {
+    pluginScopes.push({
+      nodeModules: dirs.getPluginsNodeModules(),
+      names: [...new Set([...Object.keys(states), ...Object.keys(dependencies)])],
+    });
+  }
+  if (projectRegistry && !samePath(path.dirname(projectRegistry), plugins)) {
+    const projectPlugins = path.dirname(projectRegistry);
+    // Native discovery enumerates dependencies and linked runtime state in
+    // both package prefixes. Project packages can shadow an otherwise valid link.
+    const packageFile = path.join(projectPlugins, "package.json");
+    const lockFile = path.join(projectPlugins, "omp-plugins.lock.json");
+    const projectDeps = objectField((await json(packageFile)) ?? {}, "dependencies", packageFile);
+    const projectStates = objectField((await json(lockFile)) ?? {}, "plugins", lockFile);
+    const names = [...new Set([...Object.keys(projectDeps), ...Object.keys(projectStates)])];
+    for (const name of names) {
+      if (name === NAME || (withBrief && name === BRIEF_NAME))
+        throw new Error(
+          `${name} is already registered in the project plugin directory ${projectPlugins}; that scope takes precedence over a development link`,
+        );
+    }
+    if (withBrief)
+      pluginScopes.push({ nodeModules: path.join(projectPlugins, "node_modules"), names });
+  }
   const installedPaths: string[] = [];
   for (const file of new Set([
     path.join(plugins, "installed_plugins.json"),
@@ -450,8 +537,6 @@ async function main(): Promise<void> {
 
   let briefLinkNeeded = false;
   if (withBrief) {
-    if (!Bun.semver.satisfies(String(host.version), ">=18.5.1"))
-      throw new Error("The optional /brief editor requires OMP 18.5.1 or newer");
     const briefManifest = await json(path.join(briefCheckout, "package.json"));
     if (
       briefManifest?.name !== BRIEF_NAME ||
@@ -460,6 +545,7 @@ async function main(): Promise<void> {
         JSON.stringify(["./extension.ts"])
     )
       throw new Error("Unexpected optional brief package; review dev:install for this manifest");
+    checkHostRange(briefManifest, BRIEF_NAME, host.version);
     await readFile(path.join(briefCheckout, "extension.ts"));
     const previous = await stat(briefLink);
     const ours = previous?.isSymbolicLink() && samePath(briefLink, briefCheckout);
@@ -472,12 +558,7 @@ async function main(): Promise<void> {
       throw new Error(
         `${BRIEF_NAME} has a stale registration in ${lockPath}; repair or uninstall it with OMP first`,
       );
-    await checkExistingBrief(
-      dirs,
-      checkout,
-      [...new Set([...Object.keys(states), ...Object.keys(dependencies)])],
-      installedPaths,
-    );
+    await checkExistingBrief(dirs, checkout, pluginScopes, installedPaths);
     briefLinkNeeded = !ours || !known;
   }
 

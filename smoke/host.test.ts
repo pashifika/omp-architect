@@ -33,7 +33,7 @@ test("real OMP discovery accepts package agents and restricts explorer without c
   const explorer = result.agents.find((agent) => agent.name === "omp-explorer");
   expect(worker?.model).toEqual(["@implementation"]);
   expect(explorer?.model).toEqual(["@research"]);
-  expect(explorer?.tools).toEqual(["read", "grep", "find", "ls", "yield"]);
+  expect(explorer?.tools).toEqual(["read", "grep", "find", "ls"]);
   expect(
     resolveSpawnPolicy(worker?.spawns === "*" ? "*" : (worker?.spawns?.join(",") ?? "")).enabled,
   ).toBe(false);

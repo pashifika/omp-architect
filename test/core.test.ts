@@ -16,7 +16,7 @@ const approved: Verdict = {
 };
 function material(content: string): ReviewMaterial {
   return {
-    ref: `artifact://review/${digest(content)}`,
+    ref: `local://architect-review/${digest(content)}.md`,
     sha256: digest(content),
     bytes: Buffer.byteLength(content, "utf8"),
     content,
@@ -621,20 +621,14 @@ describe("verified full review material", () => {
     const first = material(`${"prefix ".repeat(3000)}FIRST_MIDDLE${" suffix".repeat(3000)}`);
     const second = material(first.content.replace("FIRST_MIDDLE", "OTHER_MIDDLE"));
     await s.review("completion", first, reviewer, undefined, "first");
-    await s.review(
-      "completion",
-      { ...first, ref: "artifact://other-ref" },
-      reviewer,
-      undefined,
-      "cached",
-    );
+    await s.review("completion", { ...first, ref: "local://2.log" }, reviewer, undefined, "cached");
     expect(calls).toBe(1);
     expect(s.lastReview).toMatchObject({
       invocationId: "cached",
       status: "cache_hit",
       charged: false,
       attempt: 1,
-      artifactRef: "artifact://other-ref",
+      artifactRef: "local://2.log",
     });
     await s.review("completion", second, reviewer);
     expect(calls).toBe(2);

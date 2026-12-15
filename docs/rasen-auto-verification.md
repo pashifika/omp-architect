@@ -1,6 +1,6 @@
 # Rasen Auto verification
 
-## Current pipeline-free revision — 2026-10-05
+## Historical pipeline-free revision — 2026-10-05
 
 The current contract is described in [setup and limits](rasen-auto.md). An
 existing change is sufficient input; no pipeline, prepared task list, or
@@ -11,7 +11,8 @@ and artifact references, without an outer review-cycle or project runtime ledger
 
 ### Verified results
 
-The locked host is **OMP 18.6.0**, using **Bun 1.3.14** and **TypeScript 5.9.3**.
+This run used **OMP 18.6.0**, **Bun 1.3.14** and **TypeScript 5.9.3**.
+See [installation](installation.md) for the current minimum versions.
 Validation was partitioned after the last narrowly scoped runtime fixes:
 
 - Final source: formatting, type checking, and **408 non-installer unit tests /
