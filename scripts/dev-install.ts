@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 /** Checkout installation only. Native OMP owns every registry write. */
 import { spawnSync } from "node:child_process";
+import { statSync } from "node:fs";
 import { lstat, readFile, readdir, realpath, stat as followStat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import * as path from "node:path";
@@ -110,9 +111,20 @@ async function loadEnvironment(dirs: HostDirs, checkout: string): Promise<void> 
   dirs.refreshDirsFromEnv();
 }
 
+// On Windows, OMP's path normalization stages the native addon under HOME
+// even during dry runs. Directory IDs match through junctions and 8.3 aliases
+// without loading it. Registry files must match by path, not by hard link.
+function pathKey(dirs: HostDirs, input: string): string {
+  if (process.platform !== "win32") return dirs.normalizePathForComparison(input);
+  const resolved = path.resolve(dirs.stripWindowsExtendedLengthPrefix(input));
+  const info = statSync(resolved, { bigint: true, throwIfNoEntry: false });
+  if (info?.isDirectory() && info.ino !== 0n) return `dir:${info.dev}:${info.ino}`;
+  return resolved.toLowerCase();
+}
+
 /** Filesystem-only equivalent of OMP's resolveActiveProjectRegistryPath. */
 async function projectRegistryPath(dirs: HostDirs, checkout: string): Promise<string | null> {
-  const normalize = dirs.normalizePathForComparison;
+  const normalize = (input: string) => pathKey(dirs, input);
   const nativeConfig = dirs.CONFIG_DIR_NAME;
   const legacyName = dirs.getConfigDirName();
   const userConfig = normalize(dirs.getBaseConfigRoot());
@@ -405,8 +417,7 @@ async function main(): Promise<void> {
       );
     }
   }
-  const samePath = (a: string, b: string) =>
-    dirs.normalizePathForComparison(a) === dirs.normalizePathForComparison(b);
+  const samePath = (a: string, b: string) => pathKey(dirs, a) === pathKey(dirs, b);
 
   const manifest = await json(path.join(checkout, "package.json"));
   if (manifest?.name !== NAME || typeof manifest.version !== "string") {

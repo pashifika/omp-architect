@@ -815,7 +815,11 @@ describe("development installer against the installed native OMP host", () => {
       }
       const output = `${JSON.stringify(frames)}\n${stderr}`;
       expect(exitCode, output).toBe(0);
-      expect(stderr, output).toBe("");
+      // The host reports slow cold starts on stderr even for a successful RPC
+      // handshake. Accept only its two-line progress notices, not diagnostics.
+      expect(stderr, output).toMatch(
+        /^(?:Still starting after \d+s — phase: [^\r\n]+\r?\n  logs: [^\r\n]+ · re-run with PI_DEBUG_STARTUP=1 for streaming phase markers\r?\n)*$/,
+      );
       const response = frames.find((frame) => frame.id === "commands");
       if (response?.success !== true) throw new Error(`Command inventory failed:\n${output}`);
       const commands = response.data.commands.map((command: Json) => command.name);
