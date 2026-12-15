@@ -741,11 +741,11 @@ async function main(): Promise<void> {
   );
 }
 
-if (import.meta.main) {
-  try {
-    await main();
-  } catch (error) {
-    console.error(`dev-install: ${error instanceof Error ? error.message : String(error)}`);
-    process.exitCode = 1;
-  }
+// CLI entry point only. Bun's import.meta.main compares path spellings, which
+// need not agree for a Windows checkout under a short-name temp directory.
+try {
+  await main();
+} catch (error) {
+  console.error(`dev-install: ${error instanceof Error ? error.message : String(error)}`);
+  process.exitCode = 1;
 }

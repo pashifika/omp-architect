@@ -128,6 +128,9 @@ async function fixture(
     BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
     BUN_INSTALL: path.join(base, "bun"),
     BUN_INSTALL_CACHE_DIR: path.join(base, "bun-cache"),
+    // The minimal PATH has no Node. Give bun run its runtime explicitly so it
+    // doesn't stage bun.exe and node.exe in the Windows dry-run snapshot.
+    NODE: process.execPath,
     NODE_ENV: "test",
     TERM: "dumb",
     NO_COLOR: "1",
@@ -171,7 +174,8 @@ function install(f: Fixture, ...args: string[]) {
 
 function succeeded(result: ReturnType<typeof install>) {
   expect(result.output).not.toContain("dev-install:");
-  expect(result.status).toBe(0);
+  expect(result.status, result.output).toBe(0);
+  expect(result.stdout.trim(), "Installer exited without reporting a result").not.toBe("");
 }
 
 async function absent(file: string) {
@@ -206,7 +210,7 @@ async function snapshot(root: string): Promise<Record<string, string>> {
 async function rejectedWithoutWrites(f: Fixture, pattern: RegExp, ...args: string[]) {
   const before = await snapshot(f.base);
   const result = install(f, ...args);
-  expect(result.status).toBe(1);
+  expect(result.status, result.output).toBe(1);
   expect(result.output).toMatch(pattern);
   expect(result.output).not.toContain("running: omp");
   expect(result.output).not.toContain("secret-not-for-errors");
