@@ -100,19 +100,27 @@ function sendReceipt(to = "reviewer", from = "Main", outcome = "woken") {
 function fixture() {
   const registry = new AgentRegistry();
   const jobs: AsyncJob[] = [];
+  let generation = 0;
   const main = {
     getAgentId: () => "Main",
     sessionId: "main-session",
     asyncJobManager: {
-      getAllJobs: () => [...jobs],
-      getJob: (id: string) => jobs.find((job) => job.id === id),
+      get latestGeneration() {
+        return generation;
+      },
+      // Worker-hosted assistants get a new RPC snapshot on each lookup.
+      getAllJobs: () => jobs.map((job) => ({ ...job })),
+      getJob: (id: string) => {
+        const job = jobs.find((job) => job.id === id);
+        return job && { ...job };
+      },
     },
   } as unknown as AgentSession;
   registry.register({ id: "Main", displayName: "Main", kind: "main", session: main });
   const messages: Message[] = [];
   const child = {
     getAgentId: () => "reviewer",
-    sessionId: "reviewer-session",
+    sessionManager: { getSessionId: () => "reviewer-session" },
     messages,
   } as unknown as AgentSession;
   const ref = registry.register({
@@ -146,7 +154,8 @@ function fixture() {
   const outcome = (extra: Partial<AsyncJob> = {}) => {
     const acceptedAt = registry.get("reviewer")?.lifecycle?.acceptedAt ?? Date.now();
     const job: AsyncJob = {
-      id: `native-job-${jobs.length + 1}`,
+      id: `native-job-${++generation}`,
+      generation,
       type: "task",
       ownerId: "Main",
       agentId: "reviewer",
@@ -287,7 +296,7 @@ test("a replacement registry ref with the same agent ID cannot inherit a native 
     history: {},
     session: {
       messages,
-      sessionId: "replacement-session",
+      sessionManager: { getSessionId: () => "replacement-session" },
       getAgentId: () => "reviewer",
     } as unknown as AgentSession,
   });
@@ -1094,6 +1103,85 @@ test("detached task evidence rereads its admitted native job after scheduling is
   expect(await f.collect()).toEqual([]);
 });
 
+test("detached message-result tasks use the scoped native transcript, not job summaries or later wakes", async () => {
+  const f = modelEvidenceFixture();
+  f.evidence.admit("detached-task", "task", {}, f.admission);
+  const job = f.outcome({ status: "running", endTime: undefined });
+  f.evidence.receipt("detached-task", {
+    progress: [{ id: "reviewer", agent: "omp-reviewer", status: "running" }],
+    async: { jobId: job.id },
+  });
+  job.status = "completed";
+  job.endTime = job.startTime + 4;
+  job.resultText = "Native rendered summary and continuation instructions";
+  job.latestDetails = {
+    progress: [{ id: "reviewer", agent: "omp-reviewer", status: "completed", ...f.metadata }],
+    async: { jobId: job.id },
+  };
+  f.messages.push(
+    assistant("I will inspect", job.startTime + 1, "toolUse"),
+    assistant("Original native report", job.startTime + 4),
+    incoming("later-wake", "Do another task", job.endTime),
+    assistant("Later wake report", job.endTime),
+  );
+  const [receipt] = await f.collect();
+  expect(receipt.evidence).toBe("Original native report");
+  expect(receipt.producer.model?.thinkingLevel).toBe("high");
+});
+
+test("message-result wakes require current native publication and use that job's model attribution", async () => {
+  const f = modelEvidenceFixture();
+  f.admit("send", "Review the migration");
+  const timestamp = Date.now();
+  f.messages.push(
+    {
+      role: "user",
+      steering: true,
+      attribution: "agent",
+      parentIrc: { from: "Main", body: "Review the migration" },
+      content: "<parent-irc-steer>Review the migration</parent-irc-steer>",
+      timestamp,
+    },
+    assistant("Final unstructured report", timestamp + 1),
+  );
+  f.ref.lifecycle = { terminalAt: timestamp + 2 };
+  const wake = f.outcome({
+    startTime: timestamp,
+    endTime: timestamp + 3,
+    status: "running",
+    latestDetails: {
+      progress: [
+        {
+          id: "reviewer",
+          ...f.metadata,
+          resolvedThinkingLevel: "medium",
+        },
+      ],
+    },
+  });
+  expect(await f.collect()).toEqual([]);
+  wake.status = "completed";
+  expect(await f.collect()).toEqual([]);
+  wake.agentOutputPublished = true;
+  const [receipt] = await f.collect();
+  expect(receipt.evidence).toBe("Final unstructured report");
+  expect(receipt.producer.model?.thinkingLevel).toBe("medium");
+});
+
+test("a later focused user prompt supersedes the admitted wake report", async () => {
+  const f = fixture();
+  f.admit("send", "Review the migration");
+  const timestamp = Date.now();
+  f.messages.push(
+    incoming("wake", "Review the migration", timestamp),
+    { role: "user", attribution: "user", content: "Report on an unrelated task", timestamp },
+    assistant("Unrelated report", timestamp + 1),
+  );
+  f.ref.lifecycle = { terminalAt: timestamp + 2 };
+  f.outcome({ startTime: timestamp, endTime: timestamp + 3, agentOutputPublished: true });
+  expect(await f.collect()).toEqual([]);
+});
+
 test("old detached jobs and later wake jobs cannot be adopted as a fresh task admission", async () => {
   const f = fixture();
   const old = f.outcome({ status: "running", endTime: undefined });
@@ -1151,7 +1239,7 @@ test("each detached batch job supplies only its own terminal snapshot", async ()
   });
   f.evidence.receipt("batch-task", {
     progress: [row("reviewer", "running"), row("reviewer-two", "running")],
-    async: { jobId: first.id },
+    async: { jobId: first.id, jobIds: [first.id, second.id] },
   });
   // The second registered job finishes first, retaining a stale running peer.
   second.status = "completed";
@@ -1366,7 +1454,10 @@ test("pending registration cannot borrow an old or replaced native async job", a
       async: { jobId: job.id },
     };
     f.evidence.receipt("unscoped-registration", details);
-    if (!prior) f.jobs.splice(f.jobs.indexOf(job), 1, { ...job });
+    if (!prior) {
+      f.jobs.splice(f.jobs.indexOf(job), 1);
+      f.outcome({ id: job.id, status: "running", promise: settled.promise });
+    }
     f.registry.register({
       id: "reviewer",
       parentId: "Main",
@@ -1400,7 +1491,7 @@ test("every pending detached batch peer binds its own first native registration"
     agent: "omp-reviewer",
     status: "pending",
   }));
-  const details = { progress, async: { jobId: first.id } };
+  const details = { progress, async: { jobId: first.id, jobIds: [first.id, second.id] } };
   first.latestDetails = details;
   second.latestDetails = details;
   f.evidence.receipt("batch-registration", details);
@@ -1457,7 +1548,7 @@ test("batch registration excludes foreign, prior and differently grouped jobs", 
       agent: "omp-reviewer",
       status: "pending",
     }));
-    first.latestDetails = { progress, async: { jobId: first.id } };
+    first.latestDetails = { progress, async: { jobId: first.id, jobIds: [first.id, second.id] } };
     second.latestDetails = {
       progress,
       async: { jobId: excluded === "batch" ? "other-batch" : first.id },
@@ -1498,7 +1589,7 @@ test("queued batch peers bind from native pending rows before per-job details ex
         agent: "omp-reviewer",
         status: "pending",
       })),
-      async: { jobId: first.id },
+      async: { jobId: first.id, jobIds: [first.id, second.id] },
     });
     const register = () =>
       f.registry.register({
@@ -1536,7 +1627,7 @@ test("contradictory later batch metadata revokes cached recipient and execution 
     });
     f.evidence.receipt("queued-batch", {
       progress: [{ id: "reviewer-two", agent: "omp-reviewer", status: "pending" }],
-      async: { jobId: first.id },
+      async: { jobId: first.id, jobIds: [first.id, second.id] },
     });
     const contradiction = {
       async: { jobId: "foreign-batch" },

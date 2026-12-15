@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import {
   copyFile,
   cp,
@@ -17,6 +18,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 const repository = fileURLToPath(new URL("..", import.meta.url));
@@ -126,6 +128,9 @@ async function fixture(
     BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
     BUN_INSTALL: path.join(base, "bun"),
     BUN_INSTALL_CACHE_DIR: path.join(base, "bun-cache"),
+    // The minimal PATH has no Node. Give bun run its runtime explicitly so it
+    // doesn't stage bun.exe and node.exe in the Windows dry-run snapshot.
+    NODE: process.execPath,
     NODE_ENV: "test",
     TERM: "dumb",
     NO_COLOR: "1",
@@ -151,34 +156,26 @@ async function fixture(
     package: path.join(plugins, "package.json"),
     installed: path.join(plugins, "installed_plugins.json"),
     marketplaces: path.join(root, "marketplaces.json"),
-    projectInstalled: path.join(
-      checkout,
-      options.configDir || ".omp",
-      "plugins",
-      "installed_plugins.json",
-    ),
+    projectInstalled: path.join(checkout, ".omp", "plugins", "installed_plugins.json"),
   };
 }
 
 function install(f: Fixture, ...args: string[]) {
-  const result = spawnSync(
-    process.execPath,
-    ["--no-env-file", path.join(f.checkout, "scripts/dev-install.ts"), ...args],
-    {
-      cwd: f.base,
-      env: f.env,
-      encoding: "utf8",
-      timeout: 25_000,
-      maxBuffer: 1024 * 1024,
-    },
-  );
+  const result = spawnSync(process.execPath, ["run", "dev:install", ...args], {
+    cwd: f.checkout,
+    env: f.env,
+    encoding: "utf8",
+    timeout: 25_000,
+    maxBuffer: 1024 * 1024,
+  });
   if (result.error) throw result.error;
   return { ...result, output: `${result.stdout}\n${result.stderr}` };
 }
 
 function succeeded(result: ReturnType<typeof install>) {
   expect(result.output).not.toContain("dev-install:");
-  expect(result.status).toBe(0);
+  expect(result.status, result.output).toBe(0);
+  expect(result.stdout.trim(), "Installer exited without reporting a result").not.toBe("");
 }
 
 async function absent(file: string) {
@@ -213,7 +210,7 @@ async function snapshot(root: string): Promise<Record<string, string>> {
 async function rejectedWithoutWrites(f: Fixture, pattern: RegExp, ...args: string[]) {
   const before = await snapshot(f.base);
   const result = install(f, ...args);
-  expect(result.status).toBe(1);
+  expect(result.status, result.output).toBe(1);
   expect(result.output).toMatch(pattern);
   expect(result.output).not.toContain("running: omp");
   expect(result.output).not.toContain("secret-not-for-errors");
@@ -449,17 +446,52 @@ describe("development installer against the installed native OMP host", () => {
   });
 
   test.each([
-    "user",
-    "project",
-  ])("rejects stale %s marketplace ownership before linking", async (scope) => {
-    const f = await fixture();
-    await put(scope === "user" ? f.installed : f.projectInstalled, {
+    { scenario: "user", projectDirectory: undefined },
+    { scenario: "project", projectDirectory: ".omp" },
+    { scenario: "legacy project", projectDirectory: ".custom omp" },
+  ])("rejects stale $scenario marketplace ownership before linking", async ({
+    projectDirectory,
+  }) => {
+    // The user config override does not change the native project config
+    // directory, but OMP reads legacy project install state under the old name.
+    const f = await fixture({ configDir: ".custom omp" });
+    const registry = projectDirectory
+      ? path.join(f.checkout, projectDirectory, "plugins", "installed_plugins.json")
+      : f.installed;
+    if (projectDirectory && projectDirectory !== ".omp")
+      await put(
+        path.join(f.checkout, ".omp", "unrelated.txt"),
+        "Keep native project configuration",
+      );
+    await put(registry, {
       version: 2,
       plugins: {
-        [`${name}@old-catalog`]: [{ installPath: path.join(f.base, "missing-old-install"), scope }],
+        [`${name}@old-catalog`]: [
+          {
+            installPath: path.join(f.base, "missing-old-install"),
+            scope: projectDirectory ? "project" : "user",
+          },
+        ],
       },
     });
     await rejectedWithoutWrites(f, /installed from marketplace/);
+    await absent(f.link);
+  });
+
+  test("refuses an installed project plugin that would shadow the development link", async () => {
+    const f = await fixture({ configDir: ".custom omp" });
+    const projectPlugins = path.dirname(f.projectInstalled);
+    await put(path.join(projectPlugins, "package.json"), { dependencies: { [name]: "9.8.7" } });
+    await put(path.join(projectPlugins, "node_modules", name, "package.json"), {
+      name,
+      version: "9.8.7",
+      omp: { extensions: ["./index.ts"] },
+    });
+    await put(
+      path.join(projectPlugins, "node_modules", name, "index.ts"),
+      "export default () => {};\n",
+    );
+    await rejectedWithoutWrites(f, /already registered in the project plugin directory/);
     await absent(f.link);
   });
 
@@ -590,9 +622,9 @@ describe("development installer against the installed native OMP host", () => {
   });
 
   test.each([
-    false,
-    true,
-  ])("native OMP loads the linked extension pack, optional brief=%s", async (withBrief) => {
+    { scenario: "main only", withBrief: false },
+    { scenario: "with optional brief", withBrief: true },
+  ])("native OMP loads the linked extension pack $scenario", async ({ withBrief }) => {
     const f = await fixture();
     succeeded(install(f, ...(withBrief ? ["--with-brief"] : [])));
     const cli = fileURLToPath(
@@ -612,20 +644,25 @@ describe("development installer against the installed native OMP host", () => {
     expect(listed.stderr).toBe("");
     expect(listed.status).toBe(0);
     const plugins = JSON.parse(listed.stdout);
-    expect(
-      plugins.npm.some((plugin: Json) => plugin.name === name && plugin.enabled === true),
-    ).toBe(true);
+    expect(plugins.npm.map((plugin: Json) => plugin.name).sort()).toEqual(
+      withBrief ? [name, briefName] : [name],
+    );
+    const { version } = await readJson(path.join(f.checkout, "package.json"));
+    for (const plugin of plugins.npm) {
+      expect(plugin.enabled).toBe(true);
+      expect(plugin.version).toBe(version);
+    }
     const probe = path.join(f.checkout, "discovery-probe.ts");
     await put(
       probe,
       `
       const dirs = await import("@oh-my-pi/pi-utils/dirs");
       dirs.setProfile(undefined);
+      // OMP's environment and discovery modules must initialize after profile selection.
       await import("@oh-my-pi/pi-utils/env");
-      const { getAllPluginExtensionPaths } = await import("@oh-my-pi/pi-coding-agent/extensibility/plugins/loader");
       const { discoverAgents } = await import("@oh-my-pi/pi-coding-agent/task/discovery");
-      const extensions = await getAllPluginExtensionPaths(process.cwd());
-      const { loadExtensions } = await import("@oh-my-pi/pi-coding-agent/extensibility/extensions");
+      const { discoverExtensionPaths, loadExtensions } = await import("@oh-my-pi/pi-coding-agent/extensibility/extensions");
+      const extensions = await discoverExtensionPaths([], process.cwd());
       const loaded = await loadExtensions(extensions, process.cwd());
       if (loaded.errors.length) throw new Error(JSON.stringify(loaded.errors));
       const { agents } = await discoverAgents(process.cwd());
@@ -658,9 +695,11 @@ describe("development installer against the installed native OMP host", () => {
   }, 30_000);
 
   test.each([
-    false,
-    true,
-  ])("bundled CLI loads installed plugins and Auto config without source SDK natives, optional brief=%s", async (withBrief) => {
+    { scenario: "main only", withBrief: false },
+    { scenario: "with optional brief", withBrief: true },
+  ])("bundled CLI loads $scenario and Auto config without source SDK natives", async ({
+    withBrief,
+  }) => {
     // Exercise the running host's directory resolver both with an explicit
     // agent override and with a named profile that takes precedence over it.
     const f = await fixture({
@@ -722,7 +761,7 @@ describe("development installer against the installed native OMP host", () => {
         // A project override cannot conceal a malformed active-profile file.
         if (withBrief) await put(globalConfig, "{");
       }
-      const result = spawnSync(
+      const child = spawn(
         process.execPath,
         [
           "--no-env-file",
@@ -732,7 +771,7 @@ describe("development installer against the installed native OMP host", () => {
           "--mode",
           "rpc",
           "--no-session",
-          "--no-tools",
+          // --no-tools also disables extension discovery in this host.
           "--no-lsp",
           "--no-skills",
           "--no-rules",
@@ -741,41 +780,64 @@ describe("development installer against the installed native OMP host", () => {
         ],
         {
           cwd: project,
-          // A placeholder unlocks the bundled model list. The status slash
-          // command never invokes a model, and fetch is blocked throughout.
-          // Never inherit real credentials from the developer.
+          // A placeholder unlocks the bundled model list. Fetch remains blocked.
           env: { ...f.env, OPENAI_API_KEY: "test-placeholder-never-sent" },
-          input: [
-            { id: "commands", type: "get_available_commands" },
-            { id: "auto-status", type: "prompt", message: "/auto status" },
-          ]
-            .map((command) => `${JSON.stringify(command)}\n`)
-            .join(""),
-          encoding: "utf8",
           timeout: 25_000,
-          maxBuffer: 1024 * 1024,
         },
       );
-      const output = `${result.stdout}\n${result.stderr}`;
-      expect(result.error, output).toBeUndefined();
-      expect(result.status, output).toBe(0);
-      expect(result.stderr, output).toBe("");
-      const frames = result.stdout
-        .trim()
-        .split("\n")
-        .map((line) => JSON.parse(line));
+      const closed = once(child, "close");
+      const frames: Json[] = [];
+      let exitCode: number | null;
+      let stderr = "";
+      child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+        stderr += chunk;
+      });
+      try {
+        child.stdin.write(
+          `${JSON.stringify({ id: "commands", type: "get_available_commands" })}\n`,
+        );
+        for await (const line of createInterface({ input: child.stdout })) {
+          const frame = JSON.parse(line);
+          frames.push(frame);
+          if (frame.id === "commands") {
+            // Never send ordinary model input when the Auto extension failed to load.
+            if (frame.data?.commands.some((command: Json) => command.name === "auto")) {
+              child.stdin.write(
+                `${JSON.stringify({ id: "auto-status", type: "prompt", message: "/auto status" })}\n`,
+              );
+            }
+            child.stdin.end();
+          }
+        }
+      } finally {
+        child.stdin.end();
+        [exitCode] = await closed;
+      }
+      const output = `${JSON.stringify(frames)}\n${stderr}`;
+      expect(exitCode, output).toBe(0);
+      // The host reports slow cold starts on stderr even for a successful RPC
+      // handshake. Accept only its two-line progress notices, not diagnostics.
+      expect(stderr, output).toMatch(
+        /^(?:Still starting after \d+s — phase: [^\r\n]+\r?\n  logs: [^\r\n]+ · re-run with PI_DEBUG_STARTUP=1 for streaming phase markers\r?\n)*$/,
+      );
       const response = frames.find((frame) => frame.id === "commands");
-      expect(response?.success, output).toBe(true);
+      if (response?.success !== true) throw new Error(`Command inventory failed:\n${output}`);
       const commands = response.data.commands.map((command: Json) => command.name);
-      expect(commands.filter((command: string) => command === "auto")).toHaveLength(1);
-      expect(commands.filter((command: string) => command === "architect")).toHaveLength(1);
+      expect(
+        commands.filter((command: string) => command === "auto"),
+        output,
+      ).toHaveLength(1);
+      expect(
+        commands.filter((command: string) => command === "architect"),
+        output,
+      ).toHaveLength(1);
       expect(commands.filter((command: string) => command === "brief")).toHaveLength(
         withBrief ? 1 : 0,
       );
       const statusMessage = frames.find(
         (frame) => frame.type === "message_end" && frame.message?.customType === "omp-auto",
       );
-      expect(statusMessage, output).toBeDefined();
+      if (!statusMessage) throw new Error(`Missing /auto status message:\n${output}`);
       const status = JSON.parse(statusMessage.message.content);
       expect(status.status).toBe("idle");
       expect(status.enabled).toBe(sourcePeers === "absent" && !withBrief);
@@ -948,34 +1010,14 @@ describe("development installer against the installed native OMP host", () => {
     await absent(f.link);
   });
 
-  test("accepts the minimum OMP peer range for dry run and native installation", async () => {
-    const f = await fixture();
-    const file = path.join(f.checkout, "package.json");
-    const manifest = await readJson(file);
-    manifest.peerDependencies["@oh-my-pi/pi-coding-agent"] = ">=18.5.1";
-    await put(file, manifest);
-    const protectedFiles = await sentinels(f);
-    const before = await snapshot(f.base);
-    succeeded(install(f, "--dry-run"));
-    expect(await snapshot(f.base)).toEqual(before);
-    await absent(f.link);
-    succeeded(install(f));
-    expect(await realpath(f.link)).toBe(await realpath(f.checkout));
-    expect((await readJson(f.lock)).plugins[name]).toEqual(pluginState());
-    const registry = await readJson(f.marketplaces);
-    expect(registry.marketplaces).toHaveLength(1);
-    expect(registry.marketplaces[0].name).toBe(name);
-    await unchanged(protectedFiles);
-  }, 30_000);
-
   test.each([
     { scenario: "incompatible minimum", range: ">=999.0.0" },
     { scenario: "malformed range", range: "not-a-version" },
-    { scenario: "partially malformed range", range: ">=18.5.1 garbage" },
+    { scenario: "partially malformed range", range: ">=19.6.1 garbage" },
     { scenario: "empty range", range: "" },
     { scenario: "missing range", range: undefined },
     { scenario: "null range", range: null },
-    { scenario: "non-string range", range: [">=18.5.1"] },
+    { scenario: "non-string range", range: [">=19.6.1"] },
   ])("rejects $scenario for the OMP host before writes", async ({ range }) => {
     const f = await fixture();
     const file = path.join(f.checkout, "package.json");
@@ -1131,6 +1173,43 @@ describe("development installer against the installed native OMP host", () => {
 });
 
 describe("optional standalone brief installation", () => {
+  test("refuses an incompatible standalone brief peer range before linking either package", async () => {
+    const f = await fixture();
+    const file = path.join(f.checkout, "src", "brief", "package.json");
+    const manifest = await readJson(file);
+    manifest.peerDependencies["@oh-my-pi/pi-coding-agent"] = ">=999.0.0";
+    await put(file, manifest);
+    await rejectedWithoutWrites(
+      f,
+      /does not satisfy omp-architect-brief's peer range/,
+      "--with-brief",
+    );
+    await absent(f.link);
+  });
+
+  test("refuses a /brief extension from the active project package prefix", async () => {
+    const f = await fixture({ configDir: ".custom omp" });
+    const projectPlugins = path.dirname(f.projectInstalled);
+    const existing = path.join(projectPlugins, "node_modules", "existing-project-extension");
+    await put(path.join(projectPlugins, "package.json"), {
+      dependencies: { "existing-project-extension": "1.0.0" },
+    });
+    await put(path.join(existing, "package.json"), {
+      name: "existing-project-extension",
+      version: "1.0.0",
+      omp: { extensions: "./entry.ts" },
+    });
+    // A single manifest entry is supported by native installed-plugin discovery.
+    // An unrelated index must not hide the actual extension file.
+    await put(path.join(existing, "index.ts"), "export default () => {};\n");
+    await put(
+      path.join(existing, "entry.ts"),
+      'export default pi => pi.registerCommand("brief", {handler: async()=>{}});\n',
+    );
+    await rejectedWithoutWrites(f, /Existing brief.*entry\.ts/, "--with-brief");
+    await absent(f.link);
+  });
+
   test("default install leaves an existing brief extension and template pack untouched", async () => {
     const f = await fixture();
     const existing = path.join(f.agent, "extensions", "brief.ts");

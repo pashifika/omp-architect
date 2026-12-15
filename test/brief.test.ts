@@ -2,19 +2,10 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import brief from "../src/brief/runtime.ts";
-
-type Pi = Parameters<typeof brief>[0];
-type Command = Parameters<Pi["registerCommand"]>[1];
-type SessionHandler = Parameters<Pi["on"]>[1];
-type Factory = NonNullable<
-  NonNullable<Parameters<SessionHandler>[1]["ui"]>["addAutocompleteProvider"]
->;
-type Provider = Parameters<Parameters<Factory>[0]>[0];
+import { briefCommand, type BriefCommand } from "../src/brief/runtime.ts";
 
 let root: string;
-let command: Command;
-let provider: Provider;
+let command: BriefCommand;
 let sent: string[];
 let notices: string[];
 const context = { ui: { notify: (message: string) => notices.push(message) } };
@@ -35,32 +26,12 @@ beforeEach(() => {
   writeFileSync(join(pack, "ts.md"), "---\naliases: typescript\n---\nTS {scope}");
   sent = [];
   notices = [];
-  const inner: Provider = {
-    getSuggestions: () => null,
-    getForceFileSuggestions: () => ({
-      items: [{ value: "file.txt", label: "file.txt" }],
-      prefix: "file",
-    }),
-    applyCompletion: () => null,
-    getInlineHint: () => null,
-    trySyncSlashCompletion: () => null,
-    trySyncInlineReplace: () => null,
-  };
-  brief({
+  command = briefCommand({
     cwd: root,
-    pi: { getAgentDir: () => join(root, "global") },
-    registerCommand: (_name, registered) => {
-      command = registered;
+    getAgentDir: () => join(root, "global"),
+    sendUserMessage: async (content) => {
+      sent.push(content);
     },
-    on: (_event, handler) =>
-      handler(undefined, {
-        ui: {
-          addAutocompleteProvider: (factory) => {
-            provider = factory(inner);
-          },
-        },
-      }),
-    sendUserMessage: (content) => sent.push(content),
   });
 });
 
@@ -89,99 +60,54 @@ test("unknown scopes do not submit partial prompts", async () => {
   expect(notices).toHaveLength(1);
 });
 
-const tabCases = [
+interface CompletionCase {
+  scenario: string;
+  prefix: string;
+  expected: string[] | null;
+}
+
+const completionCases: CompletionCase[] = [
+  { scenario: "no suggestions for the free-form variable", prefix: "review ", expected: null },
   {
-    scenario: "Tab lists scopes at the empty first scope position",
-    input: "/brief review change ",
+    scenario: "a variable matching a scope is still free-form",
+    prefix: "review ru",
+    expected: null,
+  },
+  {
+    scenario: "space lists all available scopes",
+    prefix: "review change ",
     expected: ["rust", "rust-claude", "ts"],
   },
   {
-    scenario: "Tab lists remaining scopes without a typed prefix",
-    input: "/brief review change rust ",
+    scenario: "a selected scope is no longer offered",
+    prefix: "review change rust ",
     expected: ["rust-claude", "ts"],
   },
   {
-    scenario: "Tab excludes a scope already selected through an alias",
-    input: "/brief review change rs ",
+    scenario: "an alias also excludes its canonical name",
+    prefix: "review change rs ",
     expected: ["rust-claude", "ts"],
   },
+  { scenario: "alias prefix", prefix: "review change c", expected: ["rust-claude"] },
+  { scenario: "uppercase alias", prefix: "review change CL", expected: ["rust-claude"] },
   {
-    scenario: "Tab matches an alias prefix and inserts the canonical name",
-    input: "/brief review change c",
-    expected: ["rust-claude"],
-  },
-  {
-    scenario: "Tab matches an uppercase alias",
-    input: "/brief review change CL",
-    expected: ["rust-claude"],
-  },
-  {
-    scenario: "Tab keeps an exact scope instead of selecting a longer sibling",
-    input: "/brief review change rust",
+    scenario: "exact match beats a longer sibling",
+    prefix: "review change rust",
     expected: ["rust"],
   },
+  { scenario: "a scaffold can target the global root", prefix: "new g", expected: ["global"] },
+  { scenario: "unknown block", prefix: "review change missing", expected: null },
 ];
 
-test.each(tabCases)("$scenario", async ({ input, expected }) => {
-  // Editor.handleInput(Tab) selects this hook rather than getSuggestions.
-  const result = await provider.getForceFileSuggestions!([input], 0, input.length);
-  expect(new Set(result?.items.map((item) => item.value))).toEqual(new Set(expected));
+test.each(completionCases)("$scenario", ({ prefix, expected }) => {
+  const items = command.getArgumentCompletions(prefix);
+  expect(items?.map((item) => item.label).sort() ?? null).toEqual(expected);
 });
 
-test("accepting an alias replaces only that scope token", async () => {
-  const input = "/brief review my-change rust c";
-  const result = await provider.getForceFileSuggestions!([input], 0, input.length);
-  const applied = provider.applyCompletion(
-    [input],
-    0,
-    input.length,
-    result!.items[0]!,
-    result!.prefix,
+test("an alias completion preserves the full argument prefix and its separators", () => {
+  expect(command.getArgumentCompletions("review  my-change rust,c")?.[0]?.value).toBe(
+    "review  my-change rust,rust-claude ",
   );
-  expect(applied?.lines).toEqual(["/brief review my-change rust rust-claude "]);
-});
-
-const silentCases = [
-  { scenario: "the free-form variable position has no scope candidates", input: "/brief review " },
-  { scenario: "a variable matching a scope remains free-form input", input: "/brief review ru" },
-  { scenario: "an exact scope stays unchanged on Enter", input: "/brief review change rust" },
-  { scenario: "an exact alias stays unchanged on Enter", input: "/brief review change rs" },
-];
-
-test.each(silentCases)("$scenario", async ({ input }) => {
-  expect(await provider.getSuggestions([input], 0, input.length)).toBeNull();
-  expect(provider.trySyncSlashCompletion(input)).toBeNull();
-});
-
-const automaticCases = [
-  {
-    scenario: "a space after the variable lists scopes without another argument",
-    input: "/brief review a ",
-    expected: ["rust", "rust-claude", "ts"],
-  },
-  {
-    scenario: "a space after a chosen scope lists remaining scopes",
-    input: "/brief review a rust ",
-    expected: ["rust-claude", "ts"],
-  },
-];
-
-test.each(automaticCases)("$scenario", async ({ input, expected }) => {
-  const result = await provider.getSuggestions([input], 0, input.length);
-  expect(result?.items.map((item) => item.value).sort()).toEqual([...expected].sort());
-  expect(provider.trySyncSlashCompletion(input)).toBeNull();
-});
-
-test("typing an alias prefix offers its canonical scope", async () => {
-  const input = "/brief review change c";
-  const result = await provider.getSuggestions([input], 0, input.length);
-  expect(result?.items.map((item) => item.value)).toEqual(["rust-claude"]);
-});
-
-test("file Tab completion remains available outside brief", async () => {
-  const input = "file";
-  const result = await provider.getForceFileSuggestions!([input], 0, input.length);
-  expect(result?.items.map((item) => item.value)).toEqual(["file.txt"]);
 });
 
 test("CRLF frontmatter and unknown placeholders share Auto's formatter", async () => {
@@ -238,10 +164,7 @@ test("project pack shadows global pack and global-only pack is discoverable", as
   await command.handler("review local", context);
   await command.handler("global-only remote", context);
   expect(sent).toEqual(["Review local / local\nScopes: \n", "GLOBAL remote"]);
-  const input = "/brief ";
-  const result = await provider.getSuggestions([input], 0, input.length);
-  expect(result?.items.filter((item) => item.value === "review")).toHaveLength(1);
-  expect(result?.items.find((item) => item.value === "global-only")?.description).toContain(
-    "global",
-  );
+  const items = command.getArgumentCompletions("");
+  expect(items?.filter((item) => item.label === "review")).toHaveLength(1);
+  expect(items?.find((item) => item.label === "global-only")?.description).toContain("global");
 });

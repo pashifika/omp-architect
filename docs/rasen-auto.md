@@ -26,9 +26,11 @@ historical proof limits are recorded in [verification](rasen-auto-verification.m
    Auto reads `AgentSession.skills`, including native global, project, and packaged
    skills and their registered names. No particular generated profile or installed
    `rasen-auto` skill is required; the Auto skill itself is excluded as a candidate
-3. Keep normal OMP async settings and configure models with native `modelRoles`.
-   See [examples/auto-config.yml](../examples/auto-config.yml). Auto does not switch
-   the main model or disable async execution
+3. Configure models with native `modelRoles`.
+   See [examples/auto-config.yml](../examples/auto-config.yml). Auto routes each
+   admitted task by role at spawn. Omit `model` and `effort` on task items; the
+   default `task.perCallModel: off` is supported. Auto does not switch the main
+   model or disable async execution
 4. Authenticate `typesafe` through OMP's `/login`, or set `TYPESAFE_API_KEY` in
    the OMP process environment. The running session's
    `authStorage.keys.get("typesafe")` preserves normal OMP precedence, including
@@ -85,7 +87,7 @@ There are two distinct kinds of history:
 - **Auto orchestration history:** Auto appends small versioned events through
   OMP `appendEntry` and reads the active branch through `getBranch`. Events bind
   the run, change, action, chosen skill, input/output facts, decision, and native
-  receipt/artifact references. Full evidence remains in native artifacts. There
+  receipt references. Full evidence remains in the session's `local://N.log` files. There
   is no new project filesystem runtime or second writer for skill-owned records
 
 Native history survives as session evidence; it is not executable state. Reading,
@@ -203,7 +205,7 @@ be settled by Auto's public native-work observations.
 OMP retains task/Bash/Eval execution, jobs, messages, IRC, wake/revival, rereview,
 result delivery, and cancellation. Auto observes public APIs; it does not patch
 native execution or wake observers, replace async scopes, or filter late native
-results. Normal async settings remain unchanged.
+results. No background-execution override is needed.
 
 The lifecycle is `running → draining → paused/completed`:
 

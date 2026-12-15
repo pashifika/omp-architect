@@ -3,9 +3,8 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
-import type { AutocompleteProvider } from "@oh-my-pi/pi-tui/autocomplete";
-import type { CustomEditor as NativeEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import type { ExtensionComposerKeyHandler } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 
 const childFlag = "OMP_ARCHITECT_NATIVE_EDITOR_TEST";
 
@@ -56,29 +55,21 @@ if (process.env[childFlag] !== "1") {
       );
       expect(result.error, `${result.stdout}\n${result.stderr}`).toBeUndefined();
       expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
-      expect(result.stderr).toContain("57 pass");
+      expect(result.stderr).toMatch(/\b[1-9]\d* pass\b/);
       expect(result.stderr).toContain("0 fail");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   }, 30_000);
 } else {
-  // Direct native TUI imports exercise OMP's current editor without starting the
-  // CLI, loading a session, installing an extension, or making any model call.
-  const { CombinedAutocompleteProvider } = await import("@oh-my-pi/pi-tui/autocomplete");
-  const { CustomEditor } = await import("@oh-my-pi/pi-tui/prompt/custom-editor");
-  const { KeybindingsManager } = await import("@oh-my-pi/pi-tui/app-keybindings");
-  const { setKeybindings } = await import("@oh-my-pi/pi-tui/keybindings");
-  const { getEditorTheme, initThemeSync } = await import("@oh-my-pi/pi-tui/theme/theme");
-  const { createCommandEditor } = await import("../src/brief/editor.ts");
-  const commandEditor = createCommandEditor(CustomEditor);
-  const { completeAuto } = await import("../src/auto/completion.ts");
-  const { default: brief } = await import("../src/brief/runtime.ts");
-
-  initThemeSync("ascii");
-  const theme = getEditorTheme();
-  const keybindings = new KeybindingsManager();
-  setKeybindings(keybindings);
+  // SDK imports initialize host state. Only load them inside the isolated process.
+  const { loadExtensions } = await import("@oh-my-pi/pi-coding-agent/extensibility/extensions");
+  const { CombinedAutocompleteProvider } = await import(
+    "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete"
+  );
+  const { Composer } = await import("@oh-my-pi/pi-coding-agent/ui/composer/index");
+  const { createTestTerminal } = await import("@oh-my-pi/pi-tui/testing/terminal");
+  const { decodeInput } = await import("@oh-my-pi/pi-tui/driver/input/decoder");
   const cwd = process.cwd();
   const pack = path.join(cwd, ".omp", "brief", "toy");
   mkdirSync(pack, { recursive: true });
@@ -92,219 +83,242 @@ if (process.env[childFlag] !== "1") {
   writeFileSync(path.join(pack, "alpine.md"), "Alpine {scope}");
   writeFileSync(path.join(pack, "ci.md"), "---\naliases: check\n---\nCI {scope}");
 
-  type Pi = Parameters<typeof brief>[0];
-  type Session = Parameters<Pi["on"]>[1];
-  type UI = NonNullable<Parameters<Session>[1]["ui"]>;
-  type WrappedProvider = Parameters<Parameters<NonNullable<UI["addAutocompleteProvider"]>>[0]>[0];
-  type StandaloneFactory = Parameters<NonNullable<UI["setEditorComponent"]>>[0];
-  type Mode = "auto" | "auto with brief" | "shared brief" | "standalone brief";
+  const main = path.resolve(import.meta.dir, "../index.ts");
+  const brief = path.resolve(import.meta.dir, "../src/brief/extension.ts");
 
-  function create(mode: Mode, original = false) {
-    const inner = new CombinedAutocompleteProvider(
-      [
-        { name: "auto", getArgumentCompletions: (prefix) => completeAuto(prefix, cwd) },
-        { name: "brief" },
-        {
-          name: "echo",
-          getArgumentCompletions: () => [{ value: "accepted ", label: "accepted" }],
-        },
-      ],
-      cwd,
-    );
-    let provider: AutocompleteProvider = inner;
-    let standalone: StandaloneFactory | undefined;
-    if (mode !== "auto") {
-      brief({
-        cwd,
-        pi: { getAgentDir: () => path.join(cwd, "global"), CustomEditor },
-        registerCommand: () => {},
-        sendUserMessage: () => {
-          throw new Error("Editor tests must never dispatch to a model");
-        },
-        on: (_event, handler) =>
-          handler(undefined, {
-            ui: {
-              setEditorComponent: (factory) => {
-                standalone = factory;
-              },
-              addAutocompleteProvider: (factory) => {
-                // The runtime's compatibility surface is readonly and accepts
-                // unknown hints, while OMP consumes the same runtime objects.
-                const compatible = {
-                  getSuggestions: inner.getSuggestions.bind(inner),
-                  getForceFileSuggestions: inner.getForceFileSuggestions.bind(inner),
-                  applyCompletion: inner.applyCompletion.bind(inner),
-                  getInlineHint: inner.getInlineHint.bind(inner),
-                  trySyncSlashCompletion: inner.trySyncSlashCompletion.bind(inner),
-                  trySyncInlineReplace: () => null,
-                } as unknown as WrappedProvider;
-                provider = factory(compatible) as unknown as AutocompleteProvider;
-              },
-            },
-          }),
-      });
-    }
-    // No screen renderer is required for editor key handling. The real native
-    // constructor accepts the host factory's (tui, theme, keybindings) shape.
-    const tui = undefined as unknown as Parameters<typeof commandEditor>[0];
-    const editor = original
-      ? new CustomEditor(theme)
-      : mode === "standalone brief"
-        ? (standalone!(tui, theme, keybindings) as NativeEditor)
-        : commandEditor(tui, theme, keybindings);
-    expect(editor).toBeInstanceOf(CustomEditor);
-    editor.setAutocompleteProvider(provider);
+  async function open(paths: string[]) {
+    const { extensions, errors } = await loadExtensions(paths, cwd);
+    expect(errors).toEqual([]);
     const submissions: string[] = [];
-    editor.onSubmit = (text) => {
-      submissions.push(text);
+    const composer = new Composer({ onSubmit: (text) => submissions.push(text) });
+    const terminal = createTestTerminal(() => ({ dock: composer.node }), { columns: 100 });
+    terminal.focus(composer.field);
+
+    // Present only the public extension hooks. In particular no legacy editor
+    // constructor or raw Composer object is handed to the extensions.
+    const ui = {
+      composer: {
+        addKeyHandler: (handler: ExtensionComposerKeyHandler) =>
+          composer.addKeyHandler((key) => handler(key)),
+      },
+      getEditorText: () => composer.text(),
+      setEditorText: (text: string) => composer.setText(text),
+      pasteToEditor: (text: string) => terminal.paste(text),
     };
-    return { editor, submissions };
-  }
-
-  async function popup(editor: NativeEditor) {
-    const deadline = Date.now() + 1500;
-    while (!editor.isShowingAutocomplete() && Date.now() < deadline) await delay(5);
-    expect(editor.isShowingAutocomplete()).toBe(true);
-    // Also check the factory passed a usable native theme to its superclass.
-    expect(editor.render(100).length).toBeGreaterThan(0);
-  }
-
-  const enterKeys = [
-    { name: "Enter", key: "\r" },
-    { name: "Kitty Enter", key: "\x1b[13u" },
-  ];
-  for (const mode of ["auto", "auto with brief", "shared brief", "standalone brief"] as const) {
-    const prefix = mode.startsWith("auto") ? "/auto start sample --brief toy" : "/brief toy sample";
-    describe(mode, () => {
-      test("Space opens block suggestions without inserting a block", async () => {
-        const { editor, submissions } = create(mode);
-        editor.setText(prefix);
-        await delay(120);
-        expect(editor.isShowingAutocomplete()).toBe(false);
-        editor.handleInput(" ");
-        await popup(editor);
-        expect(editor.getText()).toBe(`${prefix} `);
-        expect(submissions).toEqual([]);
-        editor.handleInput("\x1b");
-      });
-
-      test("Tab explicitly accepts an alias candidate and Enter keeps that choice", async () => {
-        const { editor, submissions } = create(mode);
-        editor.setText(`${prefix} `);
-        editor.handleInput("ch");
-        await popup(editor);
-        editor.handleInput("\t");
-        expect(editor.getText()).toBe(`${prefix} ci `);
-        expect(submissions).toEqual([]);
-        editor.handleInput("\r");
-        expect(submissions).toEqual([`${prefix} ci`]);
-      });
-
-      for (const { name, key } of enterKeys) {
-        for (const chosen of ["", " alpha"]) {
-          test(`${name} submits ${chosen ? "chosen" : "zero"} blocks without accepting the popup`, async () => {
-            const { editor, submissions } = create(mode);
-            editor.setText(`${prefix}${chosen}`);
-            editor.handleInput(" ");
-            await popup(editor);
-            editor.handleInput(key);
-            expect(submissions).toEqual([`${prefix}${chosen}`]);
-            expect(editor.getText()).toBe("");
-            expect(editor.isShowingAutocomplete()).toBe(false);
-          });
-        }
-        test(`${name} ignores a stale popup before its debounced refresh`, async () => {
-          const { editor, submissions } = create(mode);
-          editor.setText(`${prefix} alpha `);
-          editor.handleInput("c");
-          await popup(editor);
-          editor.handleInput("i");
-          expect(editor.isShowingAutocomplete()).toBe(true);
-          editor.handleInput(key);
-          expect(submissions).toEqual([`${prefix} alpha ci`]);
-          expect(editor.getText()).toBe("");
-          // A pending debounce must not bring the dismissed popup back.
-          await delay(120);
-          expect(editor.isShowingAutocomplete()).toBe(false);
-        });
-        test(`${name} without a popup preserves exact block names and aliases`, () => {
-          for (const block of ["alpha", "a"]) {
-            const { editor, submissions } = create(mode);
-            editor.setText(`${prefix} ${block}`);
-            expect(editor.isShowingAutocomplete()).toBe(false);
-            editor.handleInput(key);
-            expect(submissions).toEqual([`${prefix} ${block}`]);
-          }
-        });
-      }
-
-      test("LF dismisses suggestions and retains the native newline behavior", async () => {
-        const { editor, submissions } = create(mode);
-        editor.setText(`${prefix} alpha`);
-        editor.handleInput(" ");
-        await popup(editor);
-        editor.handleInput("\n");
-        expect(submissions).toEqual([]);
-        expect(editor.getText()).toBe(`${prefix} alpha \n`);
-        expect(editor.isShowingAutocomplete()).toBe(false);
-      });
-
-      test("an unrelated command keeps native Enter-to-accept behavior", async () => {
-        const guarded = create(mode);
-        const native = create(mode, true);
-        for (const { editor } of [guarded, native]) {
-          editor.setText("/echo ");
-          editor.handleInput("a");
-          await popup(editor);
-          editor.handleInput("\r");
-        }
-        expect(guarded.editor.getText()).toBe(native.editor.getText());
-        expect(guarded.submissions).toEqual(native.submissions);
-        expect(`${guarded.editor.getText()}${guarded.submissions.join()}`).toContain("accepted");
-      });
-
-      test("ordinary text, editing, Space, and LF stay identical to the native editor", () => {
-        const guarded = create(mode);
-        const native = create(mode, true);
-        for (const key of ["plain", " ", "text", "\x7f", "\n", "next"]) {
-          guarded.editor.handleInput(key);
-          native.editor.handleInput(key);
-          expect(guarded.editor.getText()).toBe(native.editor.getText());
-          expect(guarded.submissions).toEqual(native.submissions);
-        }
-        guarded.editor.handleInput("\r");
-        native.editor.handleInput("\r");
-        expect(guarded.submissions).toEqual(native.submissions);
-      });
-    });
-  }
-
-  describe("auto option and pack positions with optional brief loaded", () => {
-    test("Space lists the optional flag and only Tab inserts it", async () => {
-      const { editor, submissions } = create("auto with brief");
-      editor.setText("/auto start sample");
-      editor.handleInput(" ");
-      await popup(editor);
-      expect(editor.getText()).toBe("/auto start sample ");
-      editor.handleInput("\t");
-      expect(editor.getText()).toBe("/auto start sample --brief ");
-      expect(submissions).toEqual([]);
-      editor.handleInput("\x1b");
-    });
-
-    for (const { name, key } of enterKeys) {
-      for (const prefix of ["/auto start sample", "/auto start sample --brief"]) {
-        test(`${name} does not insert an unchosen option or pack after ${prefix}`, async () => {
-          const { editor, submissions } = create("auto with brief");
-          editor.setText(prefix);
-          editor.handleInput(" ");
-          await popup(editor);
-          expect(editor.getText()).toBe(`${prefix} `);
-          editor.handleInput(key);
-          expect(submissions).toEqual([prefix]);
-          expect(editor.isShowingAutocomplete()).toBe(false);
-        });
-      }
+    async function emit(type: string, project = cwd) {
+      const ctx = { cwd: project, agent: { kind: "main" }, ui };
+      for (const extension of extensions)
+        for (const handler of extension.handlers.get(type) ?? []) await handler({ type }, ctx);
     }
+    await emit("session_start");
+    composer.setAutocomplete(
+      new CombinedAutocompleteProvider(
+        [
+          ...extensions.flatMap((extension) => [...extension.commands.values()]),
+          {
+            name: "echo",
+            getArgumentCompletions: () => [{ value: "accepted ", label: "accepted" }],
+          },
+        ],
+        cwd,
+      ),
+    );
+    return {
+      composer,
+      terminal,
+      submissions,
+      emit,
+      input(raw: string) {
+        for (const event of decodeInput(raw, { kitty: raw.startsWith("\x1b[") }))
+          terminal.backend.dispatch(event);
+        terminal.render();
+      },
+      async popup(typed: string, label: string) {
+        // Seeding the draft doesn't trigger completion. Type the final key(s)
+        // through the focused field and wait for OMP's async provider.
+        terminal.type(typed);
+        await nextTurn();
+        terminal.render();
+        expect(composer.completing()).toBe(true);
+        expect(terminal.screen().join("\n")).toContain(label);
+      },
+      async [Symbol.asyncDispose]() {
+        await emit("session_shutdown");
+        terminal.dispose();
+      },
+    };
+  }
+
+  const briefPrefix = "/brief toy sample";
+  const autoPrefix = "/auto start sample --brief toy";
+  interface CommandCase {
+    scenario: string;
+    paths: string[];
+    prefix: string;
+  }
+  const commands: CommandCase[] = [
+    { scenario: "standalone brief with an issue number", paths: [brief], prefix: "/brief toy #42" },
+    { scenario: "standalone auto", paths: [main], prefix: autoPrefix },
+    { scenario: "brief after auto", paths: [main, brief], prefix: briefPrefix },
+    { scenario: "auto after brief", paths: [brief, main], prefix: autoPrefix },
+  ];
+  interface SubmitCase {
+    scenario: string;
+    key: string;
+    suffix: string;
+    move?: boolean;
+  }
+  const submissions: SubmitCase[] = [
+    { scenario: "Enter with zero blocks", key: "\r", suffix: "" },
+    { scenario: "Kitty Enter with zero blocks", key: "\x1b[13u", suffix: "" },
+    { scenario: "Enter after a chosen block", key: "\r", suffix: " alpha" },
+    { scenario: "Kitty Enter after a chosen block", key: "\x1b[13u", suffix: " alpha" },
+    { scenario: "Enter after moving the highlight", key: "\r", suffix: "", move: true },
+    { scenario: "Kitty Enter after moving the highlight", key: "\x1b[13u", suffix: "", move: true },
+  ];
+  describe.each(commands)("$scenario", ({ paths, prefix }) => {
+    test.each(submissions)("$scenario submits only typed arguments", async ({
+      key,
+      suffix,
+      move,
+    }) => {
+      await using host = await open(paths);
+      const text = prefix + suffix;
+      host.composer.setText(text);
+      await host.popup(" ", "alpine");
+      expect(host.composer.text()).toBe(`${text} `);
+      if (move) host.terminal.press("down");
+      host.input(key);
+      expect(host.submissions).toEqual([`${text} `]);
+      expect(host.composer.text()).toBe("");
+      expect(host.composer.completing()).toBe(false);
+    });
+
+    test("Tab replaces an alias prefix with the canonical block", async () => {
+      await using host = await open(paths);
+      host.composer.setText(`${prefix} `);
+      await host.popup("ch", "ci");
+      host.input("\t");
+      expect(host.composer.text()).toBe(`${prefix} ci `);
+      expect(host.submissions).toEqual([]);
+      host.input("\r");
+      expect(host.submissions).toEqual([`${prefix} ci `]);
+    });
+
+    test("LF inserts a newline instead of accepting or submitting", async () => {
+      await using host = await open(paths);
+      host.composer.setText(`${prefix} alpha`);
+      await host.popup(" ", "alpine");
+      host.input("\n");
+      expect(host.composer.text()).toBe(`${prefix} alpha \n`);
+      expect(host.submissions).toEqual([]);
+      expect(host.composer.completing()).toBe(false);
+    });
+
+    test("an exact alias is not expanded on submission", async () => {
+      await using host = await open(paths);
+      host.composer.setText(`${prefix} `);
+      await host.popup("a", "alpha");
+      host.input("\r");
+      expect(host.submissions).toEqual([`${prefix} a`]);
+    });
+
+    test("a pending popup refresh cannot insert stale text or reopen after submit", async () => {
+      await using host = await open(paths);
+      host.composer.setText(`${prefix} alpha `);
+      await host.popup("c", "ci");
+      host.terminal.type("i");
+      host.input("\x1b[13u");
+      await nextTurn();
+      expect(host.submissions).toEqual([`${prefix} alpha ci`]);
+      expect(host.composer.completing()).toBe(false);
+    });
+  });
+
+  interface OptionCase {
+    scenario: string;
+    prefix: string;
+    candidate: string;
+  }
+  const options: OptionCase[] = [
+    { scenario: "optional flag", prefix: "/auto start sample", candidate: "--brief" },
+    { scenario: "brief pack", prefix: "/auto start sample --brief", candidate: "toy" },
+  ];
+  test.each(options)("Tab, not Enter, inserts the $scenario", async ({ prefix, candidate }) => {
+    await using host = await open([main, brief]);
+    host.composer.setText(prefix);
+    await host.popup(" ", candidate);
+    host.input("\r");
+    expect(host.submissions).toEqual([`${prefix} `]);
+    host.composer.setText(prefix);
+    await host.popup(" ", candidate);
+    host.input("\t");
+    expect(host.composer.text()).toBe(`${prefix} ${candidate} `);
+  });
+
+  test("Enter does not insert a highlighted pack before the first argument", async () => {
+    await using host = await open([brief]);
+    host.composer.setText("/brief");
+    await host.popup(" ", "toy");
+    host.terminal.press("down");
+    host.input("\r");
+    expect(host.submissions).toEqual(["/brief "]);
+  });
+
+  test("navigating block suggestions preserves the actual pasted variable", async () => {
+    await using host = await open([brief]);
+    host.composer.setText("/brief toy ");
+    host.composer.insertTextAttachment("issue#42");
+    await host.popup(" ", "alpine");
+    host.terminal.press("down");
+    host.input("\r");
+    expect(host.submissions.map((text) => text.trimEnd())).toEqual(["/brief toy issue#42"]);
+  });
+
+  test("other commands, plain input and pasted guidance keep native behavior", async () => {
+    await using host = await open([brief, main]);
+    host.composer.setText("/echo ");
+    await host.popup("a", "accepted");
+    host.input("\r");
+    expect(host.composer.text()).toBe("/echo accepted ");
+    expect(host.submissions).toEqual([]);
+    host.composer.setText("plain text");
+    host.input("\x7f");
+    host.input("\n");
+    host.terminal.type("next");
+    host.input("\r");
+    expect(host.submissions).toEqual(["plain tex\nnext"]);
+    host.composer.setText("/auto start sample -- ");
+    host.composer.insertTextAttachment("Keep\nthis exact text");
+    host.input("\r");
+    expect(host.submissions.at(-1)).toContain("Keep\nthis exact text");
+  });
+
+  test("session changes use the current project's packs and detach the old key handler", async () => {
+    await using host = await open([brief]);
+    const other = path.join(cwd, "other");
+    const nextPack = path.join(other, ".omp/brief/toy");
+    mkdirSync(nextPack, { recursive: true });
+    writeFileSync(path.join(nextPack, "_shared.md"), "{blocks}");
+    writeFileSync(path.join(nextPack, "switched.md"), "Switched");
+    host.composer.setText(briefPrefix);
+    await host.popup(" ", "alpha");
+    await host.emit("session_switch", other);
+    host.composer.setText(briefPrefix);
+    await host.popup(" ", "switched");
+    expect(host.terminal.screen().join("\n")).not.toContain("alpha");
+    await host.emit("session_shutdown");
+    host.input("\n");
+    expect(host.submissions).toEqual([`${briefPrefix} `]);
+  });
+
+  test("headless startup supports brief commands without composer hooks", async () => {
+    const { extensions, errors } = await loadExtensions([brief], cwd);
+    expect(errors).toEqual([]);
+    const ctx = { cwd, ui: {}, hasUI: false };
+    for (const handler of extensions[0].handlers.get("session_start") ?? [])
+      await handler({ type: "session_start" }, ctx);
+    const items = extensions[0].commands.get("brief")!.getArgumentCompletions!("toy sample ch");
+    expect(items?.map((item) => item.value)).toEqual(["toy sample ci "]);
   });
 }

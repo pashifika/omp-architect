@@ -9,7 +9,7 @@ import { digest, type ReviewMaterial } from "./core.ts";
 
 // A narrow native scratch namespace, never a project path or general read capability.
 export const reviewFilePattern = /^local:\/\/architect-review\/[a-zA-Z0-9_-]{1,80}\.md$/;
-const artifactPattern = /^artifact:\/\/(0|[1-9][0-9]{0,15})$/;
+const artifactPattern = /^local:\/\/(0|[1-9][0-9]{0,15})\.log$/;
 
 export function reviewWrite(input: Record<string, unknown>, limit: number): boolean {
   return (
@@ -21,53 +21,53 @@ export function reviewWrite(input: Record<string, unknown>, limit: number): bool
   );
 }
 
-/** Only a single literal host call is admitted through a closed plan/recovery gate. */
-export function reviewCarrier(input: Record<string, unknown>, limit: number): boolean {
+/** Recognize one foreground call in a fresh kernel without evaluating any model code. */
+export function literalEval(
+  input: Record<string, unknown>,
+  tool: "write" | "architect_checkpoint" | "auto_step",
+): Record<string, unknown> | undefined {
   if (
     input.language !== "js" ||
     input.reset !== true ||
     typeof input.code !== "string" ||
-    input.async === true
+    (input.async !== undefined && input.async !== false)
   )
-    return false;
-  const match =
-    /^(?:await tool\.write\((\{[\s\S]*\})\)|console\.log\(await tool\.write\((\{[\s\S]*\})\)\));?$/.exec(
-      input.code.trim(),
-    );
-  if (!match) return false;
+    return;
+  let code = input.code.trim();
+  if (code.endsWith(";")) code = code.slice(0, -1);
+  if (code.startsWith("console.log(") && code.endsWith(")"))
+    code = code.slice("console.log(".length, -1);
+  const prefix = `await tool.${tool}(`;
+  if (!code.startsWith(`${prefix}{`) || !code.endsWith("})")) return;
   try {
-    const args = JSON.parse(match[1] ?? match[2]);
-    if (!args || typeof args !== "object" || Array.isArray(args)) return false;
-    if (reviewWrite(args, limit)) return true;
-    return (
-      args.path === "xd://architect_checkpoint" &&
-      typeof args.content === "string" &&
-      Object.keys(args).every((key) => key === "path" || key === "content")
-    );
+    return JSON.parse(code.slice(prefix.length, -1));
   } catch {
-    return false;
+    return;
   }
 }
 
+function checkpointCarrier(input: Record<string, unknown>) {
+  const args = literalEval(input, "architect_checkpoint");
+  if (
+    args &&
+    typeof args.phase === "string" &&
+    ["plan", "recovery", "completion", "blocked"].includes(args.phase) &&
+    typeof args.evidenceRef === "string" &&
+    (artifactPattern.test(args.evidenceRef) || reviewFilePattern.test(args.evidenceRef)) &&
+    Object.keys(args).every((key) => ["phase", "evidenceRef", "steps"].includes(key))
+  )
+    return args;
+}
+
+/** Only a bounded review write or a direct checkpoint can cross a pending gate. */
+export function reviewCarrier(input: Record<string, unknown>, limit: number): boolean {
+  const write = literalEval(input, "write");
+  return write ? reviewWrite(write, limit) : checkpointCarrier(input) !== undefined;
+}
+
 /** Auto completion may run synchronously only in an otherwise effect-free Eval carrier. */
-export function completionCarrier(input: Record<string, unknown>, limit: number): boolean {
-  if (!reviewCarrier(input, limit) || typeof input.code !== "string") return false;
-  const match =
-    /^(?:await tool\.write\((\{[\s\S]*\})\)|console\.log\(await tool\.write\((\{[\s\S]*\})\)\));?$/.exec(
-      input.code.trim(),
-    );
-  if (!match) return false;
-  try {
-    const args = JSON.parse(match[1] ?? match[2]);
-    if (args.path !== "xd://architect_checkpoint" || typeof args.content !== "string") return false;
-    const checkpoint = JSON.parse(args.content);
-    return (
-      checkpoint?.phase === "completion" &&
-      Object.keys(checkpoint).every((key) => ["phase", "evidenceRef", "steps"].includes(key))
-    );
-  } catch {
-    return false;
-  }
+export function completionCarrier(input: Record<string, unknown>): boolean {
+  return checkpointCarrier(input)?.phase === "completion";
 }
 
 export async function readComplete(
@@ -115,19 +115,16 @@ export async function readComplete(
 
 async function artifactPath(ctx: ExtensionContext, ref: string): Promise<string> {
   const match = artifactPattern.exec(ref);
-  if (!match) throw new Error("Expected a complete artifact:// numeric ID from this session");
-  const root = ctx.sessionManager.getArtifactsDir();
-  const file = await ctx.sessionManager.getArtifactPath(match[1]);
-  if (!root || !file)
+  if (!match) throw new Error("Expected a complete local://N.log reference from this session");
+  const manager = ctx.sessionManager.getArtifactManager();
+  const file = await manager.getPath(match[1]);
+  if (!manager.sessionDir || !file)
     throw new Error(`Review artifact ${ref} is unavailable in the originating session`);
-  // Do not use the generic artifact resolver: it may fall back to another session.
-  const relative = path.relative(await fs.realpath(root), await fs.realpath(file));
-  if (
-    !relative ||
-    relative.startsWith(`..${path.sep}`) ||
-    relative === ".." ||
-    path.isAbsolute(relative)
-  )
+  // OMP can shorten the local root on Windows. Resolve only its parent so
+  // neither a redirected local directory nor a symlinked spill can escape.
+  const parent = await fs.realpath(path.dirname(manager.dir));
+  const expected = path.join(parent, path.basename(manager.dir), `${match[1]}.log`);
+  if (path.relative(expected, await fs.realpath(file)) !== "")
     throw new Error("Review artifact escapes the originating session");
   return file;
 }
@@ -146,11 +143,11 @@ export async function saveAutoPayload(
     throw new AutoPreflightError(
       `Auto payload must be non-empty UTF-8 text within ${limit} bytes (received ${bytes} bytes)`,
     );
-  if (!ctx.sessionManager.getArtifactsDir() || !ctx.sessionManager.getArtifactManager())
+  if (!ctx.sessionManager.getArtifactsDir())
     throw new AutoPreflightError("Native session artifact storage is unavailable for Auto");
-  const id = await ctx.sessionManager.saveArtifact(content, "auto-run");
+  const id = await ctx.sessionManager.saveArtifact(content);
   if (id === undefined) throw new AutoPreflightError("OMP could not save the Auto payload");
-  const ref = `artifact://${id}`;
+  const ref = `local://${id}.log`;
   if ((await readComplete(await artifactPath(ctx, ref), limit, signal)) !== content)
     throw new AutoPreflightError("Saved Auto payload does not match the admitted bytes");
   return Object.freeze({ ref, sha256: digest(content), bytes });
@@ -172,11 +169,11 @@ export async function saveReviewMaterial(
     throw new Error(
       `Review evidence exceeds maxReviewBytes (${limit} bytes); no review was charged`,
     );
-  if (!ctx.sessionManager.getArtifactsDir() || !ctx.sessionManager.getArtifactManager())
+  if (!ctx.sessionManager.getArtifactsDir())
     throw new Error("Native session artifact storage is unavailable; use a persistent OMP session");
-  const id = await ctx.sessionManager.saveArtifact(content, "architect-review");
+  const id = await ctx.sessionManager.saveArtifact(content);
   if (id === undefined) throw new Error("OMP could not save the review artifact");
-  const ref = `artifact://${id}`;
+  const ref = `local://${id}.log`;
   const persisted = await readComplete(await artifactPath(ctx, ref), limit, signal);
   if (persisted !== content)
     throw new Error("Saved review artifact does not match the admitted bytes");
@@ -201,7 +198,7 @@ export async function loadReviewMaterial(
     });
   } else {
     throw new Error(
-      "evidenceRef must be artifact://ID from this session or local://architect-review/NAME.md; inline summaries and arbitrary paths are unsupported",
+      "evidenceRef must be local://N.log from this session or local://architect-review/NAME.md; inline summaries and arbitrary paths are unsupported",
     );
   }
   if (!file) throw new Error(`Review evidence ${ref} is missing in this session`);

@@ -1,8 +1,10 @@
-import type { AgentSession, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import type { AgentRef, AgentSession, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { NativeAsyncHost } from "./async.ts";
 
 type NativeModel = NonNullable<AgentSession["model"]>;
 type NativeModels = Pick<ExtensionContext["models"], "resolve" | "list" | "current">;
+type NativeSession = NonNullable<AgentRef["session"]>;
+type NativeEffort = `${Exclude<NativeSession["thinkingLevel"], "inherit" | undefined>}`;
 
 /** Exact native identity, never a family-name substring or a worker assertion. */
 export interface NativeProducerModel {
@@ -24,19 +26,40 @@ const record = (value: unknown): Record<string, unknown> | undefined =>
 /** Read native routing metadata, without model-name/family/provider guessing. */
 function modelIdentity(model: NativeModel): string {
   const compat = record(model.compat);
-  const upstreams = [compat?.openRouterRouting, compat?.vercelGatewayRouting].flatMap((routing) => {
+  const singleUpstream = (routing: unknown) => {
     const only = record(routing)?.only;
-    return Array.isArray(only) && only.length === 1 && typeof only[0] === "string" && only[0]
-      ? [only[0]]
-      : [];
-  });
-  if (new Set(upstreams).size > 1) throw new Error("Native model has ambiguous routing metadata");
-  return `${model.provider}/${model.id}${upstreams.length ? `@${upstreams[0]}` : ""}`;
+    if (Array.isArray(only) && only.length === 1 && typeof only[0] === "string" && only[0])
+      return only[0];
+  };
+  const openRouter = singleUpstream(compat?.openRouterRouting);
+  const vercel = singleUpstream(compat?.vercelGatewayRouting);
+  if (openRouter && vercel && openRouter !== vercel)
+    throw new Error("Native model has ambiguous routing metadata");
+  // Match the native provider/endpoint gate: inactive compatibility settings
+  // do not select an upstream, even when they carry a single-provider list.
+  const baseUrl = model.baseUrl.toLowerCase();
+  const upstream =
+    ((model.provider === "vercel-ai-gateway" || baseUrl.includes("ai-gateway.vercel.sh")) &&
+      vercel) ||
+    ((model.provider === "openrouter" || baseUrl.includes("openrouter.ai")) && openRouter);
+  return `${model.provider}/${model.id}${upstream ? `@${upstream}` : ""}`;
 }
 
 // These are protocol values, not a model matcher. Supported efforts come only
 // from the model's native baked capability metadata, never its name/provider.
-const concreteLevels = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const concreteLevels: readonly NativeEffort[] = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "persistent",
+];
+function isConcreteLevel(level: unknown): level is NativeEffort {
+  return concreteLevels.some((known) => level === known);
+}
 const inheritedAliases = new Set(["@default", "default", "*", "pi/default"]);
 function inheritedSelector(spec: string): { level?: string } | undefined {
   const colon = spec.lastIndexOf(":");
@@ -48,7 +71,7 @@ function inheritedSelector(spec: string): { level?: string } | undefined {
     : undefined;
 }
 function knownSelectorLevel(level: string): boolean {
-  return concreteLevels.has(level) || level === "auto" || level === "inherit";
+  return isConcreteLevel(level) || level === "auto" || level === "inherit";
 }
 /** Task's explicit default aliases refer to the live session, not modelRoles.default. */
 function selectedModel(spec: string, models: NativeModels): NativeModel | undefined {
@@ -66,11 +89,10 @@ function selectedModel(spec: string, models: NativeModels): NativeModel | undefi
   return models.resolve(spec);
 }
 
-function supportsLevel(model: NativeModel, level: string): boolean {
+function supportsLevel(model: NativeModel, level: NativeEffort): boolean {
   return (
     level === "off" ||
-    (model.reasoning === true &&
-      (model.thinking?.efforts as readonly string[] | undefined)?.includes(level) === true)
+    (model.reasoning && model.thinking?.efforts.some((effort) => effort === level) === true)
   );
 }
 function sameModel(left: NativeModel, right: NativeModel): boolean {
@@ -95,10 +117,16 @@ function selectorLevel(
   if (inherited) {
     if (inherited.level !== undefined && !knownSelectorLevel(inherited.level))
       throw new Error(`Unsupported native thinking selector ${inherited.level}`);
-    return inherited.level ?? session.thinkingLevel;
+    return inherited.level ?? session.configuredThinkingLevel();
   }
 
-  if (models.list().some((model) => spec === model.id || spec === modelIdentity(model))) return;
+  const literal = spec.toLowerCase();
+  if (
+    literal === selected.id.toLowerCase() ||
+    literal === `${selected.provider}/${selected.id}`.toLowerCase() ||
+    literal === modelIdentity(selected).toLowerCase()
+  )
+    return;
   if (spec.includes(",")) {
     for (const candidate of spec
       .split(",")
@@ -169,7 +197,7 @@ export function resolveNativeRoleRoute(
     const model = selectedModel(selector, models);
     if (!model) return { error: `Native role ${role} model is unavailable: ${selector}` };
     const level = selectorLevel(selector, model, models, host.session);
-    if (level !== undefined && !concreteLevels.has(level))
+    if (level !== undefined && !isConcreteLevel(level))
       return {
         error: `Native role ${role} needs a concrete supported native thinking level instead of ${level}; coarse/dynamic effort cannot be verified through this host facade`,
       };
@@ -207,15 +235,16 @@ export function nativeRouteMatches(
 
 /** Current live configuration is authoritative for whether a worker can be reused. */
 export function nativeProducerModel(
-  session: AgentSession | null | undefined,
+  session: NativeSession | null | undefined,
 ): NativeProducerModel | undefined {
   const model = session?.model;
   if (!model || typeof model.provider !== "string" || typeof model.id !== "string") return;
+  const level = session.thinkingLevel;
   return {
     provider: model.provider,
     id: model.id,
     modelIdentity: modelIdentity(model),
-    ...(session.thinkingLevel !== undefined ? { thinkingLevel: session.thinkingLevel } : {}),
+    ...(isConcreteLevel(level) ? { thinkingLevel: level } : {}),
   };
 }
 
@@ -225,16 +254,21 @@ export function nativeResultModel(
   host: NativeAsyncHost,
 ): NativeProducerModel | undefined {
   if (typeof value?.resolvedModelIdentity !== "string") return;
-  const models = host.session.modelRegistry?.getAvailable() ?? [];
-  const liveModels = host.registry
-    .list()
-    .flatMap((ref) => (ref.session?.model ? [ref.session.model] : []));
-  const model = [...models, ...liveModels].find(
-    (candidate) => modelIdentity(candidate) === value.resolvedModelIdentity,
-  );
-  if (!model) return;
   const level = value.resolvedThinkingLevel;
-  if (level !== undefined && (typeof level !== "string" || !concreteLevels.has(level))) return;
+  if (level !== undefined && !isConcreteLevel(level)) return;
+  const matchesIdentity = (candidate: NativeModel) =>
+    modelIdentity(candidate) === value.resolvedModelIdentity;
+  let model = host.session.modelRegistry?.getAvailable().find(matchesIdentity);
+  if (!model) {
+    for (const ref of host.registry.list()) {
+      const candidate = ref.session?.model;
+      if (candidate && matchesIdentity(candidate)) {
+        model = candidate;
+        break;
+      }
+    }
+  }
+  if (!model || (level !== undefined && !supportsLevel(model, level))) return;
   return {
     provider: model.provider,
     id: model.id,
@@ -245,7 +279,7 @@ export function nativeResultModel(
 
 /** Exact native task attribution retained for a same-ref parked continuation. */
 export interface NativeRecipientProvenance {
-  ref: NonNullable<ReturnType<NativeAsyncHost["registry"]["get"]>>;
+  ref: AgentRef;
   sessionFile: string;
   model: NativeProducerModel;
 }
@@ -264,9 +298,14 @@ export function nativeReuseError(
   if (!route) return;
   const ref = recipient && recipient !== "all" ? host.registry.get(recipient.trim()) : undefined;
   const live = ref?.session;
+  // Main-thread mirrors expose the configured selector. A worker's peer-only
+  // handle exposes just the last effective effort, which could be from auto.
   const matches = live
     ? nativeRouteMatches(route, nativeProducerModel(live)) &&
-      !(route.thinkingLevel !== undefined && live.configuredThinkingLevel?.() === "auto")
+      (route.thinkingLevel === undefined ||
+        ("configuredThinkingLevel" in live &&
+          typeof live.configuredThinkingLevel === "function" &&
+          live.configuredThinkingLevel() === route.thinkingLevel))
     : ref?.status === "parked" &&
       !!provenance &&
       provenance.ref === ref &&
@@ -276,6 +315,3 @@ export function nativeReuseError(
   if (!ref || ref.parentId !== host.session.getAgentId() || !matches)
     return `Native recipient ${recipient ?? "(unknown)"} has no verified ${route.selector} route; use a fresh native task with model=${route.selector}`;
 }
-
-// Transitional names for existing evidence consumers.
-export { nativeRouteMatches as nativeStageRouteMatches, nativeReuseError as nativeStageReuseError };

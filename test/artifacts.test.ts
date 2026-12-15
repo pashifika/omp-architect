@@ -55,10 +55,8 @@ test("native review snapshot preserves every UTF-8 byte and binds mutable source
     expect(material.content).toBe(body);
     expect(material.bytes).toBe(Buffer.byteLength(body));
     expect(material.sha256).toBe(digest(body));
-    expect(material.ref).toMatch(/^artifact:\/\/\d+$/);
-    expect(
-      await fs.readFile((await f.sessionManager.getArtifactPath(material.ref.slice(11)))!, "utf8"),
-    ).toBe(body);
+    expect(material.ref).toBe("local://0.log");
+    expect(await fs.readFile((await f.sessionManager.getArtifactPath("0"))!, "utf8")).toBe(body);
     await fs.writeFile(source.file, "New content");
     expect(material.content).toBe(body);
     const changed = await loadReviewMaterial(f.ctx, source.ref, 131072);
@@ -79,12 +77,16 @@ test("reject oversized, empty, invalid UTF-8, NUL, directories and unsupported r
     for (const ref of [
       "https://example.com/review",
       "/tmp/review",
-      "artifact://0/path",
-      "artifact://0?line=1",
+      "local://00.log",
+      "local://01.log",
+      "local://0.log/path",
+      "local://0.log?line=1",
+      "local://0.log:raw",
+      "local://0.log:1-5",
       "local://architect-review/../secret.md",
       "local://other.md",
     ]) {
-      await expect(loadReviewMaterial(f.ctx, ref, 1024)).rejects.toThrow();
+      await expect(loadReviewMaterial(f.ctx, ref, 1024)).rejects.toThrow("evidenceRef must be");
     }
     const source = await f.local("replace with directory");
     await fs.unlink(source.file);
@@ -127,6 +129,14 @@ test("native local confinement rejects symlink escape", async () => {
     await fs.unlink(source.file);
     await fs.symlink(foreign.file, source.file);
     await expect(loadReviewMaterial(a.ctx, source.ref, 1024)).rejects.toThrow();
+
+    const spill = await saveReviewMaterial(a.ctx, "own spill", 1024);
+    const spillPath = (await a.sessionManager.getArtifactPath("0"))!;
+    await fs.unlink(spillPath);
+    await fs.symlink(foreign.file, spillPath);
+    await expect(loadReviewMaterial(a.ctx, spill.ref, 1024)).rejects.toThrow(
+      "escapes the originating session",
+    );
   } finally {
     await a.close();
     await b.close();
@@ -161,10 +171,7 @@ test("closed gates admit only bounded native review writes and exact single-call
       {
         language: "js",
         reset: true,
-        code:
-          "console.log(await tool.write(" +
-          JSON.stringify({ path: "xd://architect_checkpoint", content: "{}" }) +
-          "))",
+        code: 'await tool.architect_checkpoint({"phase":"plan","evidenceRef":"local://0.log"})',
       },
       1024,
     ),
@@ -204,29 +211,44 @@ test.skipIf(process.platform === "win32")(
   },
 );
 
+const checkpointCode =
+  'await tool.architect_checkpoint({"phase":"completion","evidenceRef":"local://1.log"})';
+
+test.each([
+  { scenario: "retained kernel", override: { reset: false } },
+  { scenario: "background request", override: { async: true } },
+  { scenario: "different runtime", override: { language: "py" } },
+  { scenario: "trailing call", override: { code: `${checkpointCode}; await tool.bash({})` } },
+  { scenario: "additional argument", override: { code: checkpointCode.replace("})", "},{})") } },
+  { scenario: "nonliteral argument", override: { code: "await tool.architect_checkpoint(args)" } },
+  {
+    scenario: "computed argument",
+    override: { code: checkpointCode.replace('"local://1.log"', "await tool.read({})") },
+  },
+  {
+    scenario: "inline summary",
+    override: { code: checkpointCode.replace("})", ',"summary":"inline"})') },
+  },
+  {
+    scenario: "different tool",
+    override: { code: checkpointCode.replace("architect_checkpoint", "auto_step") },
+  },
+])("checkpoint Eval rejects $scenario", ({ override }) => {
+  const input = { language: "js", reset: true, code: checkpointCode, ...override };
+  expect(reviewCarrier(input, 1024)).toBe(false);
+  expect(completionCarrier(input)).toBe(false);
+});
+
 test("Auto completion accepts only a dedicated exact native Eval checkpoint carrier", () => {
-  const args = {
-    path: "xd://architect_checkpoint",
-    content: JSON.stringify({ phase: "completion", evidenceRef: "artifact://1" }),
-  };
-  const code = `await tool.write(${JSON.stringify(args)})`;
-  expect(completionCarrier({ language: "js", reset: true, code }, 131072)).toBe(true);
+  const code = checkpointCode;
+  const input = { language: "js", reset: true, code };
+  expect(completionCarrier(input)).toBe(true);
+  expect(completionCarrier({ ...input, code: `console.log(${code});` })).toBe(true);
+  expect(completionCarrier({ ...input, code: code.replace("completion", "plan") })).toBe(false);
   expect(
-    completionCarrier({ language: "js", reset: true, code: `console.log(${code})` }, 131072),
-  ).toBe(true);
-  for (const input of [
-    { language: "js", reset: false, code },
-    { language: "js", reset: true, code: `${code}; await tool.bash({command:"true"})` },
-    {
-      language: "js",
-      reset: true,
-      code: `await tool.write(${JSON.stringify({ ...args, content: JSON.stringify({ phase: "plan", evidenceRef: "artifact://1" }) })})`,
-    },
-    {
-      language: "js",
-      reset: true,
-      code: `await tool.write(${JSON.stringify({ path: "local://architect-review/test.md", content: "body" })})`,
-    },
-  ])
-    expect(completionCarrier(input, 131072)).toBe(false);
+    completionCarrier({
+      ...input,
+      code: 'await tool.write({"path":"local://architect-review/test.md","content":"body"})',
+    }),
+  ).toBe(false);
 });

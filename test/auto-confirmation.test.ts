@@ -1,20 +1,12 @@
-import { describe, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import type { ExtensionUIContext } from "@oh-my-pi/pi-coding-agent";
-import type { Text as NativeText } from "@oh-my-pi/pi-tui";
-import type { Reconciler as NativeReconciler } from "@oh-my-pi/pi-tui/native/reconcile";
-import {
-  autoConfirmationMessage,
-  autoConfirmationTitle,
-  confirmAutoStart,
-  createAutoConfirmation,
-} from "../src/auto/confirmation.ts";
+import type { ExtensionCustomFactory, ExtensionUIContext } from "@oh-my-pi/pi-coding-agent";
+import type { UiNode } from "@oh-my-pi/pi-tui";
 
 const childFlag = "OMP_ARCHITECT_NATIVE_CONFIRMATION_TEST";
-const sdkFlag = "OMP_ARCHITECT_CONFIRMATION_TUI";
 
 if (process.env[childFlag] !== "1") {
   test("Auto confirmation in a credential-free native host", () => {
@@ -33,8 +25,6 @@ if (process.env[childFlag] !== "1") {
       mkdirSync(path.join(cwd, ".git"));
       const env: NodeJS.ProcessEnv = {
         [childFlag]: "1",
-        [sdkFlag]:
-          process.env[sdkFlag] ?? path.resolve(import.meta.dir, "../node_modules/@oh-my-pi/pi-tui"),
         PATH: path.dirname(process.execPath),
         HOME: home,
         USERPROFILE: home,
@@ -70,45 +60,83 @@ if (process.env[childFlag] !== "1") {
     }
   }, 30_000);
 } else {
-  // Use real host text wrapping/key decoding, without starting OMP or a model.
-  // An explicit alternate package directory also exercises the supported minimum.
-  const sdk = process.env[sdkFlag]!;
-  const { Text }: { Text: typeof NativeText } = await import(`${sdk}/src/components/text.ts`);
-  const { KeybindingsManager } = await import(`${sdk}/src/app-keybindings.ts`);
-  const themes = await import(`${sdk}/src/theme/theme.ts`);
-  const { visibleWidth } = await import(`${sdk}/src/utils.ts`);
-  const { Reconciler }: { Reconciler: typeof NativeReconciler } = await import(
-    `${sdk}/src/native/reconcile.ts`
+  // Load the real SDK only in the subprocess with an isolated HOME and environment.
+  const { confirmAutoStart } = await import("../src/auto/confirmation.ts");
+  const { KeybindingsManager } = await import(
+    "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings"
   );
-  themes.initThemeSync("ascii");
-  const theme = themes.theme;
-  const keybindings = new KeybindingsManager();
+  const { isUiNode, signal } = await import("@oh-my-pi/pi-tui");
+  const { decodeInput } = await import("@oh-my-pi/pi-tui/driver/input/decoder");
+  const { createTestTerminal } = await import("@oh-my-pi/pi-tui/testing/terminal");
+  const { visibleWidth } = await import("@oh-my-pi/pi-tui/text/width");
+  const { PLAIN_THEME } = await import("@oh-my-pi/pi-tui/theme/plain");
+  const { bold, inverse, strikethrough, underline } = await import("@oh-my-pi/pi-tui/theme/theme");
+
+  type UI = Pick<ExtensionUIContext, "custom">;
   const guidance =
-    "# 日本語の追加指示\n\n段落を保持しながら、既存の変更だけを慎重に実装してください。".repeat(3) +
-    "\n\n- **検証**を実行\n  - インデントを保持\n\n\n```ts\nconst value = 'そのまま';\n```\n\n末尾の指示";
+    "# 日本語の追加指示\n\n- **検証**を実行\n  - 字下げ\n\n\n```ts\nconst x = '原文';\n```\n\n末尾の指示";
+  const theme = {
+    ...PLAIN_THEME,
+    bold,
+    inverse,
+    strikethrough,
+    underline,
+    italic: (text: string) => PLAIN_THEME.style("em", text),
+  };
 
-  async function create(message = autoConfirmationMessage("sample", guidance), rows = 1000) {
-    const values: boolean[] = [];
-    let renders = 0;
-    const terminal = { rows };
-    const factory = createAutoConfirmation({ Text }, message);
-    const tui = {
-      terminal,
-      requestRender: () => {
-        renders++;
+  async function present(
+    text = guidance,
+    columns = 80,
+    rows = 24,
+    keybindings = KeybindingsManager.inMemory(),
+  ) {
+    const size = signal({ columns, rows });
+    const abort = new AbortController();
+    const shown = Promise.withResolvers<UiNode>();
+    const ui: UI = {
+      async custom<T>(factory: ExtensionCustomFactory<T>) {
+        const { promise, resolve } = Promise.withResolvers<T>();
+        const view = await factory(
+          { size, requestRender: () => {}, suspend: (run) => run() },
+          theme,
+          keybindings,
+          resolve,
+        );
+        if (!isUiNode(view)) throw new Error("Auto confirmation did not return a terminal node");
+        shown.resolve(view);
+        return promise;
       },
-    } as unknown as Parameters<typeof factory>[0];
-    const component = await factory(tui, theme, keybindings, (result) => values.push(result));
-    return { component, values, terminal, renders: () => renders };
+    };
+    const approved = confirmAutoStart(ui, "sample", text, abort.signal);
+    const view = await Promise.race([shown.promise, approved.then(() => undefined)]);
+    if (!view) throw new Error("Auto confirmation resolved before presenting a view");
+    const terminal = createTestTerminal(() => ({ dock: view }), { columns, rows });
+    terminal.focus(view);
+    return {
+      abort,
+      approved,
+      terminal,
+      resize(columns: number, rows: number) {
+        size.set({ columns, rows });
+        terminal.resize(columns, rows);
+      },
+      rawInput(data: string, kitty = false) {
+        for (const input of decodeInput(data, { kitty })) terminal.backend.dispatch(input);
+        terminal.render();
+      },
+      [Symbol.dispose]() {
+        terminal.dispose();
+      },
+    };
   }
-  const plain = (lines: readonly string[]) => lines.map((line) => Bun.stripANSI(line));
 
-  test("disclosure and frozen guidance retain their exact source bytes and separators", () => {
-    expect(autoConfirmationMessage("sample", guidance)).toEndWith(
-      `\n\nAdditional guidance (frozen for this run):\n${guidance}`,
-    );
-    expect(autoConfirmationMessage("sample", "")).not.toContain("Additional guidance");
-    const disclosure = autoConfirmationMessage("sample", "");
+  test("renders the full external disclosure and the permission limits", async () => {
+    using dialog = await present("", 120, 40);
+    const disclosure = dialog.terminal
+      .screen()
+      .slice(1, -1)
+      .map((line) => line.slice(2, -2).trimEnd())
+      .join(" ");
     expect(disclosure).toContain("requested outcome for change sample");
     expect(disclosure).toContain("bounded change facts, native work history, and tool evidence");
     expect(disclosure).toContain("TypeSafe Jev");
@@ -124,189 +152,146 @@ if (process.env[childFlag] !== "1") {
     expect(disclosure).toContain(
       "does not grant publishing, merging, deployment, deletion, archive, or expanded permissions",
     );
-    expect(disclosure).not.toContain("small-feature");
-    expect(guidance).toContain("\n\n\n```");
+    expect(disclosure).not.toContain("Additional guidance");
   });
 
-  describe("native physical rows", () => {
-    for (const width of [24, 40, 80, 120]) {
-      test(`Japanese Markdown and blank rows at ${width} columns`, async () => {
-        const message = autoConfirmationMessage("sample", guidance);
-        const { component } = await create(message);
-        const lines = plain(component.render(width));
-        expect(lines.every((line) => visibleWidth(line) === width)).toBe(true);
-        for (const line of lines.slice(1, -1)) {
-          expect(line.startsWith(`${theme.boxRound.vertical} `)).toBe(true);
-          expect(line.endsWith(` ${theme.boxRound.vertical}`)).toBe(true);
-          expect(line).not.toContain("\n");
-        }
-        const headingRows = new Text(autoConfirmationTitle, 0, 0).render(width - 4).length;
-        const bodyRows = plain(new Text(message, 0, 0).render(width - 4));
-        const shown = lines
-          .slice(1 + headingRows, 1 + headingRows + bodyRows.length)
-          .map((line) => line.slice(2, -2));
-        expect(shown).toEqual(bodyRows);
-        expect(shown.filter((line) => !line.trim()).length).toBe(
-          message.split("\n").filter((line) => !line).length,
-        );
-        // A render at another width reflows from source, never from previous rows.
-        component.render(width + 17);
-        component.invalidate?.();
-        expect(plain(component.render(width))).toEqual(lines);
-      });
-    }
-
-    test("long guidance is pageable with persistent choices and resize-safe borders", async () => {
-      const long = Array.from({ length: 60 }, (_, i) => `行 ${i}: 日本語の指示`).join("\n");
-      const { component, terminal, renders } = await create(long, 24);
-      const first = plain(component.render(80));
-      expect(first.length).toBeLessThanOrEqual(24);
-      expect(first.join("\n")).toContain("行 0:");
-      expect(first.join("\n")).not.toContain("行 59:");
-      for (let i = 0; i < 10; i++) {
-        component.handleInput!("\x1b[6~");
-        component.render(80);
-      }
-      const last = plain(component.render(80));
-      expect(last.join("\n")).toContain("行 59:");
-      expect(last.join("\n")).toContain("> Yes");
-      expect(last.every((line) => visibleWidth(line) === 80)).toBe(true);
-      terminal.rows = 40;
-      const resized = plain(component.render(40));
-      expect(resized.length).toBeLessThanOrEqual(40);
-      expect(resized.every((line) => visibleWidth(line) === 40)).toBe(true);
-      for (let i = 0; i < 10; i++) component.handleInput!("\x1b[5~");
-      expect(plain(component.render(80)).join("\n")).toContain("行 0:");
-      expect(renders()).toBeGreaterThan(0);
-    });
-
-    test("native TSP carries the same physical rows without a picker subtitle", async () => {
-      const { component } = await create();
-      for (const cols of [40, 80]) {
-        const reconciler = new Reconciler("confirmation-test");
-        const ops = reconciler.reconcile(
-          { main: [], dock: [component], layer: [] },
-          {
-            cols,
-            reduceMotion: true,
-            dark: true,
-            supports: () => true,
-            feature: () => false,
-          },
-        );
-        const nodes = ops.flatMap((op) => (op[0] === "add" ? [op[4]] : []));
-        const rows = nodes.find((node) => node.k === "rows");
-        expect(rows?.p).toEqual({ cols, lines: component.render(cols) });
-        expect(nodes.some((node) => node.k === "picker")).toBe(false);
-        expect(reconciler.fallbackCount).toBe(1);
-      }
-    });
-  });
-
-  describe("selection and cancellation", () => {
-    for (const key of ["\r", "\x1b[13u"]) {
-      test(`normal/Kitty Enter ${JSON.stringify(key)} approves once`, async () => {
-        const { component, values } = await create();
-        component.handleInput!(key);
-        component.handleInput!(key);
-        component.handleInput!("\x1b");
-        expect(values).toEqual([true]);
-      });
-    }
-    for (const key of ["\x1b", "\x03"]) {
-      test(`cancel ${JSON.stringify(key)} cannot later approve`, async () => {
-        const { component, values } = await create();
-        component.handleInput!(key);
-        component.handleInput!("\r");
-        expect(values).toEqual([false]);
-      });
-    }
-    test("No cancels, Up restores Yes, and a new dialog resets state", async () => {
-      const first = await create();
-      first.component.handleInput!("\x1b[B");
-      expect(plain(first.component.render(80)).join("\n")).toContain("> No");
-      first.component.handleInput!("\r");
-      expect(first.values).toEqual([false]);
-      const next = await create();
-      next.component.handleInput!("\x1b[B");
-      next.component.handleInput!("\x1b[A");
-      next.component.handleInput!("\r");
-      expect(next.values).toEqual([true]);
-    });
-    test("disposal suppresses stale input", async () => {
-      const { component, values } = await create();
-      component.dispose?.();
-      component.handleInput!("\r");
-      expect(values).toEqual([]);
-    });
-  });
-
-  const ui = (custom: (...args: unknown[]) => Promise<unknown>) =>
-    ({ custom }) as unknown as Pick<ExtensionUIContext, "custom">;
-
-  test("custom UI receives the abort signal and requires an explicit true result", async () => {
-    const controller = new AbortController();
-    for (const result of [true, false, undefined, "Yes"]) {
-      let options: unknown;
-      const shown = ui(async (_factory, passed) => {
-        options = passed;
-        return result;
-      });
-      expect(await confirmAutoStart({ Text }, shown, "sample", guidance, controller.signal)).toBe(
-        result === true,
-      );
-      expect(options).toEqual({ signal: controller.signal });
-    }
-  });
-
-  test("abort before, during, or immediately after presentation never starts Auto", async () => {
-    const controller = new AbortController();
-    controller.abort();
-    const unused = ui(async () => {
-      throw new Error("Aborted dialogs must not open");
-    });
-    expect(await confirmAutoStart({ Text }, unused, "sample", guidance, controller.signal)).toBe(
-      false,
+  test.each([24, 40, 80, 120])("renders literal Japanese Markdown at %i columns", async (width) => {
+    using dialog = await present(guidance, width, 90);
+    const frame = dialog.terminal.screen();
+    expect(frame.every((line) => visibleWidth(line) === width)).toBe(true);
+    const body = frame.slice(1, -1).map((line) => line.slice(2, -2).trimEnd());
+    expect(frame.slice(1, -1).every((line) => line.startsWith("│ ") && line.endsWith(" │"))).toBe(
+      true,
     );
-    const during = new AbortController();
-    expect(
-      await confirmAutoStart(
-        { Text },
-        ui(async () => {
-          during.abort();
-          throw during.signal.reason;
-        }),
-        "sample",
-        guidance,
-        during.signal,
-      ),
-    ).toBe(false);
-    const after = new AbortController();
-    expect(
-      await confirmAutoStart(
-        { Text },
-        ui(async () => {
-          after.abort();
-          return true;
-        }),
-        "sample",
-        guidance,
-        after.signal,
-      ),
-    ).toBe(false);
+    expect(body.join("\n")).toContain(guidance);
+    dialog.resize(width + 17, 90);
+    dialog.resize(width, 90);
+    expect(dialog.terminal.screen()).toEqual(frame);
   });
 
-  test("a real UI error remains a preflight error rather than approval", async () => {
-    expect(
-      confirmAutoStart(
-        { Text },
-        ui(async () => {
-          throw new Error("UI unavailable");
-        }),
-        "sample",
-        guidance,
-        new AbortController().signal,
-      ),
-    ).rejects.toThrow("UI unavailable");
+  test("scrolls through every guidance row and keeps the choices visible after resize", async () => {
+    const guidanceRows = Array.from({ length: 60 }, (_, index) => `行 ${index}: 日本語の指示`);
+    using dialog = await present(guidanceRows.join("\n"), 80, 24);
+    const screen = () => dialog.terminal.screen().join("\n");
+    expect(screen()).not.toContain("行 59:");
+    const seen = new Set<string>();
+    for (let page = 0; page < 10; page++) {
+      const shown = screen();
+      expect(shown).toContain("> Yes");
+      expect(dialog.terminal.screen().length).toBeLessThanOrEqual(24);
+      for (const row of guidanceRows) if (shown.includes(row)) seen.add(row);
+      dialog.terminal.press("pageDown");
+    }
+    expect(seen.size).toBe(guidanceRows.length);
+    expect(screen()).toContain("行 59:");
+    dialog.resize(40, 12);
+    expect(screen()).toContain("> Yes");
+    expect(dialog.terminal.screen().length).toBeLessThanOrEqual(12);
+    for (let page = 0; page < 20; page++) dialog.terminal.press("pageUp");
+    expect(screen()).toContain("Work toward the requested outcome");
+  });
+
+  interface SelectionCase {
+    readonly scenario: string;
+    readonly keys: readonly string[];
+    readonly approved: boolean;
+    readonly kitty?: boolean;
+  }
+
+  const selections: SelectionCase[] = [
+    { scenario: "legacy Enter confirms Yes", keys: ["\r"], approved: true },
+    { scenario: "Kitty Enter confirms Yes", keys: ["\x1b[13u"], approved: true, kitty: true },
+    { scenario: "Down and Enter confirm No", keys: ["\x1b[B", "\r"], approved: false },
+    {
+      scenario: "Up restores Yes after selecting No",
+      keys: ["\x1b[B", "\x1b[A", "\r"],
+      approved: true,
+    },
+    {
+      scenario: "Escape refuses even with subsequent Enter",
+      keys: ["\x1b", "\r"],
+      approved: false,
+    },
+    {
+      scenario: "Ctrl+C refuses even with subsequent Enter",
+      keys: ["\x03", "\r"],
+      approved: false,
+    },
+  ];
+
+  test.each(selections)("$scenario", async ({ keys, kitty, approved }) => {
+    using dialog = await present();
+    for (const key of keys) dialog.rawInput(key, kitty);
+    expect(await dialog.approved).toBe(approved);
+  });
+
+  test("paste, release and repeat are not consent; configured keys still work", async () => {
+    const bindings = KeybindingsManager.inMemory({
+      "tui.select.confirm": "y",
+      "tui.select.cancel": "n",
+    });
+    using dialog = await present(guidance, 80, 24, bindings);
+    expect(dialog.terminal.screen().join("\n")).toContain("y confirm; n cancel");
+    dialog.rawInput("\x1b[200~auto\x1b[201~y");
+    dialog.terminal.press("y", { kind: "release" });
+    dialog.terminal.press("y", { kind: "repeat" });
+    dialog.terminal.press("enter");
+    dialog.terminal.press("n");
+    expect(await dialog.approved).toBe(false);
+  });
+
+  test("terminal controls in guidance cannot alter the disclosure frame", async () => {
+    using dialog = await present("\x1b[2J日本語の指示\u0007", 80, 40);
+    expect(dialog.terminal.screen().join("\n")).toContain("日本語の指示");
+    expect(dialog.terminal.rows().join("\n")).not.toMatch(/\x1b\[2J|\u0007/);
+  });
+
+  test("approval stays unavailable until the terminal can show the choices", async () => {
+    using dialog = await present(guidance, 80, 3);
+    expect(dialog.terminal.screen().join("\n")).toContain("Enlarge to review Auto");
+    dialog.terminal.press("enter");
+    dialog.resize(80, 24);
+    dialog.terminal.press("escape");
+    expect(await dialog.approved).toBe(false);
+  });
+
+  test("an already-aborted confirmation does not open a view", async () => {
+    const abort = AbortSignal.abort();
+    const ui: UI = {
+      async custom() {
+        throw new Error("Aborted dialogs must not open");
+      },
+    };
+    expect(await confirmAutoStart(ui, "sample", guidance, abort)).toBe(false);
+  });
+
+  test("host receives the abort signal and aborting an open dialog is refusal", async () => {
+    const controller = new AbortController();
+    const ui: UI = {
+      async custom(_factory, options) {
+        expect(options?.signal).toBe(controller.signal);
+        controller.abort();
+        throw controller.signal.reason;
+      },
+    };
+    expect(await confirmAutoStart(ui, "sample", guidance, controller.signal)).toBe(false);
+  });
+
+  test("a host result cannot approve after abort", async () => {
+    using dialog = await present();
+    dialog.terminal.press("enter");
+    dialog.abort.abort();
+    expect(await dialog.approved).toBe(false);
+  });
+
+  test("host failure stays a preflight error rather than approval", async () => {
+    const ui: UI = {
+      async custom() {
+        throw new Error("UI unavailable");
+      },
+    };
+    expect(confirmAutoStart(ui, "sample", guidance, new AbortController().signal)).rejects.toThrow(
+      "UI unavailable",
+    );
   });
 }

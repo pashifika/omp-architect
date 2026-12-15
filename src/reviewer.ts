@@ -42,7 +42,7 @@ export function reviewOptions(
     promptTemplates: [],
     slashCommands: [],
     bindProcessState: false,
-    cacheWarming: false,
+    cacheWarming: "off",
     skipPythonPreflight: true,
     parentTaskPrefix: "omp-architect-review",
     taskDepth: 1,

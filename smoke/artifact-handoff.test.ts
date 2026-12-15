@@ -19,10 +19,9 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools/todo";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
-import type { XdevState } from "@oh-my-pi/pi-coding-agent/tools/xdev";
-import type { TodoPhase, TodoToolDetails } from "@oh-my-pi/pi-tui/tools/todo";
-import type { WriteToolDetails } from "@oh-my-pi/pi-tui/tools/write";
-import type { EvalToolDetails } from "@oh-my-pi/pi-tui/tools/eval";
+import type { EvalToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/eval";
+import type { TodoPhase, TodoToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
+import type { WriteToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/write";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import type { Config } from "../src/config.ts";
 import { digest, type Reviewer, type ReviewRequest } from "../src/core.ts";
@@ -43,15 +42,12 @@ function text(result: { content: Array<{ type: string; text?: string }> }): stri
     .join("\n");
 }
 
-function carrier(input: Record<string, unknown>): string {
-  return `console.log(await tool.write(${JSON.stringify(input)}))`;
+function carrier(tool: "write" | "architect_checkpoint", input: Record<string, unknown>): string {
+  return `console.log(await tool.${tool}(${JSON.stringify(input)}))`;
 }
 
-function checkpointInput(evidenceRef = ref, phase = "completion", plan?: string[]) {
-  return {
-    path: "xd://architect_checkpoint",
-    content: JSON.stringify({ phase, evidenceRef, ...(plan ? { steps: plan } : {}) }),
-  };
+function checkpointInput(phase = "completion", plan?: string[]) {
+  return { phase, evidenceRef: ref, ...(plan ? { steps: plan } : {}) };
 }
 
 async function fixture(
@@ -60,6 +56,7 @@ async function fixture(
     config?: Partial<Config>;
     abortSignal?: AbortController;
     runningJobs?: () => boolean;
+    denyCheckpoint?: boolean;
   } = {},
 ) {
   const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-artifact-handoff-"));
@@ -83,7 +80,10 @@ async function fixture(
     new EventBus(),
     runtime,
   );
-  const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+  const settings = Settings.isolated({
+    "tools.approvalMode": "yolo",
+    ...(options.denyCheckpoint ? { "tools.approval.architect_checkpoint": "deny" } : {}),
+  });
   const sessionManager = SessionManager.create(cwd, path.join(cwd, ".test-sessions"));
   const runner = new ExtensionRunner(
     [extension],
@@ -94,21 +94,24 @@ async function fixture(
     undefined,
     settings,
     undefined,
-    () => ({
-      running: options.runningJobs?.()
-        ? [
-            {
-              id: "background-fixture",
-              type: "bash",
-              status: "running",
-              label: "Pending verification",
-              startTime: 0,
-            },
-          ]
-        : [],
-      recent: [],
-      delivery: { queued: 0, delivering: false, pendingJobIds: [] },
-    }),
+    {
+      getSnapshot: () => ({
+        running: options.runningJobs?.()
+          ? [
+              {
+                id: "background-fixture",
+                type: "bash",
+                status: "running",
+                label: "Pending verification",
+                startTime: 0,
+              },
+            ]
+          : [],
+        recent: [],
+        delivery: { queued: 0, delivering: false, pendingJobIds: [] },
+      }),
+      cancel: () => false,
+    },
   );
   const errors: string[] = [];
   runner.onError((error) => errors.push(error.error));
@@ -127,6 +130,8 @@ async function fixture(
     getContextUsage: () => undefined,
     compact: async () => {},
     getSystemPrompt: () => [],
+    getSkills: () => [],
+    setSkillHidden: async () => {},
   });
   const checkpoint = new ExtensionToolWrapper(
     wrapRegisteredTool(extension.tools.get("architect_checkpoint")!, runner),
@@ -136,28 +141,19 @@ async function fixture(
     wrapRegisteredTool(extension.tools.get("auto_status")!, runner),
     runner,
   );
-  const xdev: XdevState = {
-    tools: new Map([
-      [checkpoint.name, checkpoint],
-      [statusTool.name, statusTool],
-    ]),
-    mountedNames: new Set([checkpoint.name, statusTool.name]),
-    builtInNames: new Set(),
-    isActive: () => false,
-  };
   let phases: TodoPhase[] = [];
-  const session = {
+  const session: ToolSession = {
     cwd,
     hasUI: false,
     settings,
     sessionManager,
     enableLsp: false,
-    xdev,
+    getSessionSpawns: () => null,
     localProtocolOptions: {
       getArtifactsDir: () => sessionManager.getArtifactsDir(),
       getSessionId: () => sessionManager.getSessionId(),
     },
-    getSessionFile: () => sessionManager.getSessionFile(),
+    getSessionFile: () => sessionManager.getSessionFile() ?? null,
     getSessionId: () => sessionManager.getSessionId(),
     getTodoPhases: () => phases,
     setTodoPhases: (next: TodoPhase[]) => {
@@ -165,7 +161,7 @@ async function fixture(
     },
     getEvalKernelOwnerId: () => owner,
     getEvalSessionId: () => owner,
-  } as unknown as ToolSession;
+  };
   const write = new ExtensionToolWrapper<WriteTool["parameters"], WriteToolDetails>(
     new WriteTool(session),
     runner,
@@ -174,12 +170,8 @@ async function fixture(
     new TodoTool(session),
     runner,
   );
-  session.getToolForEvalBridge = ((name: string) =>
-    name === "write"
-      ? write
-      : name === "todo"
-        ? todo
-        : undefined) as unknown as ToolSession["getToolForEvalBridge"];
+  const tools = [write, todo, checkpoint, statusTool];
+  session.getToolForEvalBridge = (name) => tools.find((tool) => tool.name === name);
   const evalTool = new ExtensionToolWrapper<EvalTool["parameters"], EvalToolDetails | undefined>(
     new EvalTool(session),
     runner,
@@ -251,7 +243,12 @@ test("real Eval queues native-file completion until the finished outer result re
     expect((await f.write.execute("author-body", { path: ref, content: body })).isError).not.toBe(
       true,
     );
-    const result = await f.eval("queue-completion", carrier(checkpointInput()));
+    const result = await f.eval(
+      "queue-completion",
+      carrier("architect_checkpoint", checkpointInput()),
+      undefined,
+      true,
+    );
     expect(text(result)).toContain('"status":"queued"');
     expect(text(result)).toContain('"charged":false');
     expect(text(result)).not.toContain('"decision":"approve"');
@@ -309,11 +306,11 @@ test("real Eval mutations after queued completion are observed before review and
       path: ref,
       content: "Review the exact final project state",
     });
-    await f.write.execute("prior-direct-approval", checkpointInput());
+    await f.checkpoint.execute("prior-direct-approval", checkpointInput());
     expect((await f.status()).architect.completionApproved).toBe(true);
     const result = await f.eval(
       "queue-and-mutate",
-      `${carrier(checkpointInput())};\nawait tool.write(${JSON.stringify({ path: file, content: "MUTATION_AFTER_QUEUE" })});`,
+      `${carrier("architect_checkpoint", checkpointInput())};\nawait tool.write(${JSON.stringify({ path: file, content: "MUTATION_AFTER_QUEUE" })});`,
     );
     expect(text(result)).toContain('"status":"queued"');
     expect(await Bun.file(path.join(f.cwd, file)).text()).toBe("MUTATION_AFTER_QUEUE");
@@ -360,9 +357,13 @@ test.each([
       content: "This queued review must never run",
     });
     const cancelled = new AbortController();
-    expect(text(await f.eval("queue", carrier(checkpointInput()), cancelled.signal))).toContain(
-      '"status":"queued"',
+    const queued = await f.eval(
+      "queue",
+      carrier("architect_checkpoint", checkpointInput()),
+      cancelled.signal,
+      true,
     );
+    expect(text(queued)).toContain('"status":"queued"');
     if (interruption === "cancel") {
       cancelled.abort();
       await f.runner.emit({ type: "agent_end", messages: [], willContinue: false });
@@ -434,29 +435,35 @@ test.each([
       text(
         await f.eval(
           "allowed-single-write",
-          carrier({ path: ref, content: "Final complete review body" }),
+          carrier("write", { path: ref, content: "Final complete review body" }),
           undefined,
           true,
         ),
       ),
     ).toContain("Successfully wrote");
     await expect(
-      f.eval("blocked-retained-kernel", carrier({ path: ref, content: "Unreset carrier" })),
+      f.eval(
+        "blocked-retained-kernel",
+        carrier("write", { path: ref, content: "Unreset carrier" }),
+      ),
     ).rejects.toThrow(pending);
     await expect(
       f.eval(
         "blocked-multiple-calls",
-        `${carrier({ path: ref, content: "Rejected replacement" })}; console.log("extra")`,
+        `${carrier("write", { path: ref, content: "Rejected replacement" })}; console.log("extra")`,
         undefined,
         true,
       ),
     ).rejects.toThrow(pending);
-    const reviewed = await f.eval(
-      "allowed-review-carrier",
-      carrier(checkpointInput(ref, phase, phase === "plan" ? steps : undefined)),
-      undefined,
-      true,
+    const code = carrier(
+      "architect_checkpoint",
+      checkpointInput(phase, phase === "plan" ? steps : undefined),
     );
+    await expect(f.eval("blocked-unreset-review", code)).rejects.toThrow(pending);
+    await expect(
+      f.eval("blocked-trailing-code", `${code}; await tool.write({})`, undefined, true),
+    ).rejects.toThrow(pending);
+    const reviewed = await f.eval("allowed-review-carrier", code, undefined, true);
     expect(text(reviewed)).toContain('"decision":"approve"');
     expect(f.requests).toHaveLength(1);
     expect(f.requests[0].material.content).toBe("Final complete review body");
@@ -476,7 +483,77 @@ test.each([
   }
 });
 
-test("terminal native xd abort preserves the completed provider verdict in durable notice and status", async () => {
+test("bare Eval checkpoint revisions preserve the pending plan until its steps change", async () => {
+  const corrected = [...steps.slice(0, -1), "Verify only the authorized fixture"];
+  const f = await fixture({
+    reviewer: async ({ canonicalPlan }) =>
+      canonicalPlan.at(-1) === corrected.at(-1)
+        ? approved
+        : { decision: "revise", summary: "Narrow the verification scope", issues: [] },
+  });
+  const submit = (id: string, plan?: string[]) =>
+    f.eval(
+      id,
+      `await tool.architect_checkpoint(${JSON.stringify(checkpointInput("plan", plan))})`,
+      undefined,
+      true,
+    );
+  try {
+    await f.write.execute("initial-body", { path: ref, content: "Review the fixture plan" });
+    await submit("initial", steps);
+    const first = (await f.status()).architect.plan.pending;
+    expect(first).toMatchObject({ steps, approved: false });
+    await f.write.execute("changed-body", { path: ref, content: "Limit verification scope" });
+    await submit("prose-only");
+    const revised = (await f.status()).architect;
+    expect(revised.plan.pending).toEqual(first);
+    expect(revised.attempts.plan).toBe(2);
+    expect(revised.pendingRecovery).toBe(false);
+    await expect(f.write.execute("blocked", { path: "output", content: "x" })).rejects.toThrow(
+      "Pending plan",
+    );
+    await submit("changed-steps", corrected);
+    const accepted = (await f.status()).architect.plan.approved;
+    expect(accepted.id).not.toBe(first.id);
+    expect(accepted.steps).toEqual(corrected);
+    expect(f.requests.map((request) => request.canonicalPlan)).toEqual([steps, steps, corrected]);
+    await f.todo.execute("register-repair", { op: "init", items: accepted.steps });
+    await f.write.execute("released", { path: "output", content: "Admitted" });
+    expect(await Bun.file(path.join(f.cwd, "output")).text()).toBe("Admitted");
+  } finally {
+    await f.close();
+  }
+});
+
+test("Eval dispatch honors the registered checkpoint's native approval policy", async () => {
+  const f = await fixture({ denyCheckpoint: true });
+  try {
+    await f.write.execute("author-body", { path: ref, content: "Review these proposed steps" });
+    await expect(f.todo.execute("stage-plan", { op: "init", items: steps })).rejects.toThrow(
+      "Substantial plan",
+    );
+    const input = checkpointInput("plan", steps);
+    await expect(f.checkpoint.execute("policy-direct", input)).rejects.toThrow(
+      "blocked by user policy",
+    );
+    const denied = await f.eval(
+      "policy-eval",
+      `await tool.architect_checkpoint(${JSON.stringify(input)})`,
+      undefined,
+      true,
+    );
+    expect(denied.isError).toBe(true);
+    expect(text(denied)).toContain("blocked by user policy");
+    expect(f.requests).toHaveLength(0);
+    await expect(
+      f.write.execute("still-blocked", { path: "output", content: "x" }),
+    ).rejects.toThrow("Pending plan");
+  } finally {
+    await f.close();
+  }
+});
+
+test("terminal native abort preserves the completed provider verdict in durable notice and status", async () => {
   const controller = new AbortController();
   const verdict = {
     decision: "revise" as const,
@@ -494,8 +571,8 @@ test("terminal native xd abort preserves the completed provider verdict in durab
       content: "Review the unsuccessful verification honestly",
     });
     await expect(
-      f.write.execute("terminal-checkpoint", checkpointInput(), controller.signal),
-    ).rejects.toMatchObject({ name: "AbortError" });
+      f.checkpoint.execute("terminal-checkpoint", checkpointInput(), controller.signal),
+    ).resolves.toMatchObject({ isError: true, details: verdict });
     expect(controller.signal.aborted).toBe(true);
     expect(f.requests).toHaveLength(1);
     expect(f.aborts()).toBe(1);
@@ -524,33 +601,36 @@ test("terminal native xd abort preserves the completed provider verdict in durab
   }
 });
 
-test("native xd rejects the old inline summary schema and oversized review files without attempts", async () => {
+test("native checkpoints reject inline summaries and oversized review files without attempts", async () => {
   const f = await fixture({ config: { maxReviewBytes: 1024 } });
   try {
     await expect(
-      f.write.execute("old-summary", {
-        path: "xd://architect_checkpoint",
-        content: JSON.stringify({ phase: "completion", summary: "Inline payload is unsupported" }),
+      f.checkpoint.execute("old-summary", {
+        phase: "completion",
+        summary: "Inline payload is unsupported",
       }),
     ).rejects.toThrow("inline summary/body is unsupported");
     await f.write.execute("small-native-file", {
       path: ref,
       content: "A complete native review body",
     });
-    await expect(
-      f.write.execute("mixed-inline-summary", {
-        path: "xd://architect_checkpoint",
-        content: JSON.stringify({
-          phase: "completion",
-          evidenceRef: ref,
-          summary: "Inline is still unsupported",
-        }),
-      }),
-    ).rejects.toThrow("inline summary/body is unsupported");
+    const mixed = { ...checkpointInput(), summary: "Inline is still unsupported" };
+    await expect(f.checkpoint.execute("mixed-inline-summary", mixed)).rejects.toThrow(
+      "inline summary/body is unsupported",
+    );
+    const rejected = await f.eval(
+      "mixed-inline-eval",
+      carrier("architect_checkpoint", mixed),
+      undefined,
+      true,
+    );
+    expect(text(rejected)).toContain("inline summary/body is unsupported");
+    expect(rejected.isError).toBe(true);
+    await f.stop();
     expect(f.requests).toHaveLength(0);
     expect((await f.status()).architect.attempts.completion).toBe(0);
     await f.write.execute("oversized-native-file", { path: ref, content: "界".repeat(400) });
-    const oversized = await f.write.execute("oversized-checkpoint", checkpointInput());
+    const oversized = await f.checkpoint.execute("oversized-checkpoint", checkpointInput());
     expect(oversized.isError).toBe(true);
     expect(text(oversized)).toContain("maxReviewBytes");
     expect(f.requests).toHaveLength(0);
@@ -576,7 +656,10 @@ test("reset-only native Eval carriers discard a replaced retained dispatcher bef
     await expect(f.todo.execute("stage-plan", { op: "init", items: steps })).rejects.toThrow(
       "Substantial plan",
     );
-    const input = carrier({ path: ref, content: "Review body written by the genuine native host" });
+    const input = carrier("write", {
+      path: ref,
+      content: "Review body written by the genuine native host",
+    });
     await expect(f.eval("denied-retained-dispatcher", input)).rejects.toThrow("Pending plan");
     const restored = await f.eval("reset-before-native-carrier", input, undefined, true);
     expect(text(restored)).toContain("Successfully wrote");
@@ -584,7 +667,7 @@ test("reset-only native Eval carriers discard a replaced retained dispatcher bef
     expect(await Bun.file(target).exists()).toBe(false);
     const result = await f.eval(
       "review-genuine-native-body",
-      carrier(checkpointInput(ref, "plan", steps)),
+      carrier("architect_checkpoint", checkpointInput("plan", steps)),
       undefined,
       true,
     );
@@ -617,7 +700,11 @@ test("deferred checkpoint caller cancellation during the boundary review cannot 
   });
   const controller = new AbortController();
   let stopping: ReturnType<typeof f.stop> | undefined;
-  const outer = { language: "js", code: carrier(checkpointInput()) };
+  const outer = {
+    language: "js",
+    reset: true,
+    code: carrier("architect_checkpoint", checkpointInput()),
+  };
   try {
     await f.write.execute("author-body", { path: ref, content: "Review this deferred invocation" });
     // The direct wrapper retains its caller signal while an outer Eval is active.
@@ -673,10 +760,10 @@ test("active native background jobs reject direct completion without a review at
       path: ref,
       content: "Review only after background work settles",
     });
-    const rejected = await f.write.execute("busy-direct-completion", checkpointInput());
+    const rejected = await f.checkpoint.execute("busy-direct-completion", checkpointInput());
     expect(rejected).toMatchObject({
       isError: true,
-      details: { xdev: { inner: { status: "input_rejected", charged: false } } },
+      details: { status: "input_rejected", charged: false },
     });
     expect(text(rejected)).toContain("Background jobs remain active");
     expect(f.requests).toHaveLength(0);
@@ -687,7 +774,7 @@ test("active native background jobs reject direct completion without a review at
     });
     running = false;
     expect(
-      (await f.write.execute("settled-direct-completion", checkpointInput())).isError,
+      (await f.checkpoint.execute("settled-direct-completion", checkpointInput())).isError,
     ).not.toBe(true);
     expect(f.requests).toHaveLength(1);
     expect((await f.status()).architect.completionApproved).toBe(true);
@@ -704,9 +791,13 @@ test("background jobs at the native boundary discard queued completion without l
       path: ref,
       content: "Review the final background result",
     });
-    expect(text(await f.eval("queue-before-background", carrier(checkpointInput())))).toContain(
-      '"status":"queued"',
+    const queued = await f.eval(
+      "queue-before-background",
+      carrier("architect_checkpoint", checkpointInput()),
+      undefined,
+      true,
     );
+    expect(text(queued)).toContain('"status":"queued"');
     running = true;
     expect((await f.stop())?.continue).toBe(true);
     expect(f.requests).toHaveLength(0);
@@ -718,7 +809,7 @@ test("background jobs at the native boundary discard queued completion without l
     await f.stop();
     expect(f.requests).toHaveLength(0);
     expect(
-      (await f.write.execute("fresh-completion-after-jobs", checkpointInput())).isError,
+      (await f.checkpoint.execute("fresh-completion-after-jobs", checkpointInput())).isError,
     ).not.toBe(true);
     expect(f.requests).toHaveLength(1);
     expect((await f.status()).architect).toMatchObject({

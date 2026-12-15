@@ -1,5 +1,5 @@
-import { expect, spyOn, test } from "bun:test";
-import { refreshDirsFromEnv } from "@oh-my-pi/pi-utils";
+import { expect, test } from "bun:test";
+import { parseSpillUrl, refreshDirsFromEnv } from "@oh-my-pi/pi-utils";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -14,7 +14,6 @@ import {
 } from "@oh-my-pi/pi-coding-agent";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { ArtifactManager } from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { extensionFactory } from "../src/extension.ts";
@@ -28,7 +27,7 @@ type Mode =
   | "success"
   | "prompt"
   | "deny"
-  | "held-yield"
+  | "held-result"
   | "child-abort"
   | "recursion"
   | "nested-bash"
@@ -51,9 +50,8 @@ type NativeLifecycle = {
 
 /**
  * Real task tool, agent discovery/routing, child loop, approvals and cancellation.
- * Only the fixture child's journal backend is swapped to the SDK's supported
- * MemorySessionStorage: this container denies native OS publish locks with EPERM.
- * This does not claim to verify persistent child journals or OS file locking.
+ * The session tree shares the SDK's MemorySessionStorage. It exercises real
+ * parked transcript reads and revival, not disk journal locks or persistence.
  */
 async function nativeFixture(
   mode: Mode,
@@ -81,31 +79,20 @@ async function nativeFixture(
   const id = `leaf_${crypto.randomUUID().replaceAll("-", "")}`;
   const provider = `auto-native-${crypto.randomUUID()}`;
   const api = `auto-native-api-${crypto.randomUUID()}`;
-  const storage = new MemorySessionStorage();
-  const originalOpen = SessionManager.open.bind(SessionManager);
-  const open = spyOn(SessionManager, "open").mockImplementation(
-    (file, directory, backend, options) =>
-      originalOpen(
-        file,
-        directory,
-        path.basename(file) === `${id}.jsonl` ? storage : backend,
-        options,
-      ),
-  );
   const auth = await AuthStorage.create(":memory:");
   auth.keys.setRuntime(provider, "local-fake-provider-not-a-secret");
   const settings = Settings.isolated({
     "memory.backend": "off",
-    "async.enabled": detached,
-    "bash.autoBackground.enabled": false,
+    "task.structured": mode === "child-abort",
+    // The pending-checkbox reviewer also exercises an operator-authorized explicit route.
+    "task.perCallModel": pendingVerification ? "on" : "off",
     // Exercise native async Bash jobs, not named-service process launching.
     "launch.enabled": false,
     "tools.approvalMode": "yolo",
     "tools.approval.bash": mode === "nested-bash" ? "allow" : mode === "prompt" ? "prompt" : "deny",
     "task.speculativeLaunch": false,
     "task.maxRuntimeMs": 30000,
-    // Park once before rerequest, then consume the revived session's evidence
-    // while live. MemorySessionStorage does not verify disk-only transcript reads.
+    // Park once before rerequest, then consume the revived session's evidence while live.
     "task.agentIdleTtlMs": mode === "messages" ? (options.parked ? 1000 : 60000) : 1,
     modelRoles: Object.fromEntries(
       [
@@ -121,16 +108,18 @@ async function nativeFixture(
       ].map((role) => [role, `${provider}/${role === "default" ? "main" : "leaf"}`]),
     ),
   });
+  // Execution mode is now a property of each agent, not a session-wide async switch.
+  const definition = await Bun.file(path.resolve(import.meta.dir, `../agents/${agent}.md`)).text();
   await Bun.write(
     path.join(cwd, `.omp/agents/${agent}.md`),
-    await Bun.file(path.resolve(import.meta.dir, `../agents/${agent}.md`)).text(),
+    detached ? definition : definition.replace(/^---\n/, "---\nblocking: true\n"),
   );
   const registry = new ModelRegistry(auth, path.join(cwd, "models.yml"), { settings });
   const lifecycles: NativeLifecycle[] = [];
   const childEvents: NativeEvent[] = [];
   const childTools: string[][] = [];
   const mainContexts: string[] = [];
-  const mainEnds: Array<{ isTerminal?: boolean; awaitingAsyncWork?: boolean }> = [];
+  const mainPauses: Array<{ awaiting: boolean; yielded: boolean }> = [];
   const mainTools: string[] = [];
   const mainToolResults: unknown[] = [];
   const leafResult = `Synthetic native leaf result ${id}`;
@@ -167,10 +156,9 @@ async function nativeFixture(
       maxTokens: 1024,
     })),
     streamSimple(model, context, options) {
-      // The native task label helper uses the same fake provider with no yield tool.
-      // Do not count that request as a child turn or let it consume scripted actions.
-      const child = model.id === "leaf" && context.tools?.some((tool) => tool.name === "yield");
-      const main = model.id === "main";
+      // Label requests use the provider without the agent's tools.
+      const child = model.id === "leaf" && context.tools?.some((tool) => tool.name === "bash");
+      const main = model.id === "main" && context.tools?.some((tool) => tool.name === "task");
       const request = child ? ++childRequests : main ? ++mainRequests : 0;
       if (main) mainContexts.push(JSON.stringify(context.messages));
       if (child) {
@@ -196,11 +184,19 @@ async function nativeFixture(
           : main && request === 2
             ? [
                 call("task", {
-                  name: id,
-                  agent,
-                  task: `Auto action: ${action!.actionId}\nExecute the local fake-provider test assignment once`,
-                  model: action!.admission.roleRoutes?.[agent]?.selector,
-                  solutionSpace: "Only the fixture action and one terminal yield",
+                  context: "Only this isolated native transport fixture",
+                  tasks: [
+                    {
+                      name: id,
+                      agent,
+                      ...(pendingVerification
+                        ? { model: action!.admission.roleRoutes?.[agent]?.selector }
+                        : {}),
+                      task: `Auto action: ${action!.actionId}\nExecute the local fake-provider test assignment once`,
+                      solutionSpace: "Only the fixture action and one terminal report",
+                      ...(mode === "child-abort" ? { outputSchema: { type: "object" } } : {}),
+                    },
+                  ],
                 }),
               ]
             : main &&
@@ -226,7 +222,7 @@ async function nativeFixture(
                   ? [
                       call("write", {
                         path: `agent://${id}`,
-                        content: `Auto action: ${action!.actionId}\nRecheck the native fixture and yield a fresh result`,
+                        content: `Auto action: ${action!.actionId}\nRecheck the native fixture and return a fresh result`,
                       }),
                     ]
                   : main && detached && mainMode === "wait" && request === 3
@@ -234,8 +230,7 @@ async function nativeFixture(
                     : child && mode === "nested-bash" && request === 1
                       ? [
                           call("bash", {
-                            command: "sleep 1; printf native-descendant-finished",
-                            async: true,
+                            command: "(sleep 1; printf native-descendant-finished) &",
                             timeout: 30,
                             intent: "Exercise draining a native child-owned async job",
                           }),
@@ -255,26 +250,8 @@ async function nativeFixture(
                                 intent: "Verify native approval denial",
                               }),
                             ]
-                          : child
-                            ? [
-                                call(
-                                  "yield",
-                                  mode === "child-abort"
-                                    ? { error: "Synthetic child cancellation" }
-                                    : {
-                                        data: JSON.stringify({
-                                          fixtureResult: {
-                                            skill: action!.skill.name,
-                                            status:
-                                              mode === "prompt" || mode === "deny"
-                                                ? "needs_user"
-                                                : "success",
-                                            note: leafResult,
-                                          },
-                                        }),
-                                      },
-                                ),
-                              ]
+                          : child && mode === "child-abort"
+                            ? [call("yield", { error: "Synthetic child cancellation" })]
                             : [];
       const message: AssistantMessage = {
         role: "assistant",
@@ -286,9 +263,17 @@ async function nativeFixture(
           : [
               {
                 type: "text",
-                text: main
-                  ? "Native leaf attempt ended; remaining work is unverified"
-                  : "Local task label",
+                text: child
+                  ? JSON.stringify({
+                      fixtureResult: {
+                        skill: action!.skill.name,
+                        status: mode === "prompt" || mode === "deny" ? "needs_user" : "success",
+                        note: leafResult,
+                      },
+                    })
+                  : main
+                    ? "Native leaf attempt ended; remaining work is unverified"
+                    : "Local task label",
               },
             ],
         stopReason: calls.length ? "toolUse" : "stop",
@@ -341,7 +326,7 @@ async function nativeFixture(
       };
       const heldChild =
         child &&
-        ((mode === "held-yield" && request === 1) ||
+        ((mode === "held-result" && request === 1) ||
           (mode === "nested-bash" && request <= 2) ||
           (mode === "messages" && request <= 2) ||
           (detached && request === 1));
@@ -396,8 +381,11 @@ async function nativeFixture(
     source: "fixture:project",
   });
   expect(loaded.warnings).toEqual([]);
-  const sessionManager = SessionManager.inMemory(cwd);
-  sessionManager.adoptArtifactManager(new ArtifactManager(path.join(cwd, ".test-artifacts")));
+  const sessionManager = SessionManager.create(
+    cwd,
+    path.join(cwd, ".test-artifacts"),
+    new MemorySessionStorage(),
+  );
   const created = await createAgentSession({
     cwd,
     agentDir: path.join(cwd, "isolated-agent"),
@@ -456,6 +444,8 @@ async function nativeFixture(
           if (ctx.agent.kind === "main") mainTools.push(event.toolName);
         });
         pi.on("tool_result", (event, ctx) => {
+          if (ctx.agent.kind === "main" && event.isError && event.toolName === "task")
+            errors.push({ tool: event.toolName, content: event.content });
           if (ctx.agent.kind === "main" && event.toolName === "auto_step") {
             const text = event.content.find((part) => part.type === "text");
             const boundary = JSON.parse(text?.type === "text" ? text.text : "null");
@@ -480,7 +470,7 @@ async function nativeFixture(
     skipPythonPreflight: true,
     spawns: agent,
     toolNames: mode === "messages" ? ["task", "wait", "write"] : ["task", "wait"],
-    cacheWarming: false,
+    cacheWarming: "off",
     bindProcessState: false,
     systemPrompt: "Execute only this local fake-provider fixture",
     hasUI: true,
@@ -489,10 +479,8 @@ async function nativeFixture(
   const nativeExecutors = new Map(
     ["task", "wait", "write"].map((name) => [name, session.getToolByName(name)?.execute]),
   );
-  // awaitingAsyncWork belongs to public session events. Extension agent_end
-  // notifications expose willContinue but deliberately omit that native marker.
   const unsubscribe = session.subscribe((event) => {
-    if (event.type === "agent_end") mainEnds.push(event);
+    if (event.type === "agent_pause") mainPauses.push(event);
     if (event.type === "tool_execution_end") mainToolResults.push(event);
   });
   await initializeExtensions(session, {
@@ -527,7 +515,7 @@ async function nativeFixture(
     childEvents,
     childTools,
     mainContexts,
-    mainEnds,
+    mainPauses,
     mainTools,
     mainToolResults,
     leafResult,
@@ -544,9 +532,9 @@ async function nativeFixture(
     },
     async receiptBundle(event: AutoEvent) {
       const receipt = event.nativeReceipts![0]!;
-      const file = await sessionManager.getArtifactPath(
-        String(receipt.artifactRef).replace(/^artifact:\/\//, ""),
-      );
+      const spill = parseSpillUrl(String(receipt.artifactRef));
+      expect(spill).toBeDefined();
+      const file = await sessionManager.getArtifactPath(String(spill));
       if (!file) throw new Error("Native receipt artifact is missing");
       return JSON.parse(await fs.readFile(file, "utf8"));
     },
@@ -583,7 +571,6 @@ async function nativeFixture(
       const child = AgentRegistry.global().get(id);
       if (child?.session) await child.session.dispose();
       AgentRegistry.global().unregister(id);
-      open.mockRestore();
       auth.close();
       if (mode === "nested-bash") {
         if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
@@ -657,15 +644,7 @@ for (const mode of ["success", "prompt", "deny", "child-abort", "recursion"] as 
           resolvedModelIdentity: fixture.nativeModel,
         });
         expect(fixture.counts().childRequests).toBe(mode === "recursion" ? 2 : 1);
-        if (mode === "recursion") {
-          const nested = fixture.childEvents.find(
-            ({ event }) => event.type === "tool_execution_end" && event.toolName === "task",
-          );
-          expect(nested).toBeDefined();
-          expect(JSON.stringify(nested)).toMatch(
-            /not allowed|disabled|cannot spawn|not available/i,
-          );
-        }
+        if (mode === "recursion") expectRecursionDenied(fixture);
       } else {
         expect(status.status).toBe("paused");
         expect(status.outcome).toBe("needs_user");
@@ -693,7 +672,7 @@ for (const mode of ["success", "prompt", "deny", "child-abort", "recursion"] as 
 }
 
 test("Auto stop drains an in-flight foreground native leaf without aborting it", async () => {
-  const fixture = await nativeFixture("held-yield");
+  const fixture = await nativeFixture("held-result");
   let running: Promise<void> | undefined;
   try {
     running = fixture.start();
@@ -728,6 +707,17 @@ async function waitUntil(predicate: () => boolean, description: string): Promise
 
 type NativeFixture = Awaited<ReturnType<typeof nativeFixture>>;
 
+function expectRecursionDenied(fixture: NativeFixture) {
+  expect(fixture.childTools[0]).not.toContain("task");
+  const nested = fixture.childEvents.find(
+    ({ event }) => event.type === "tool_execution_end" && event.toolName === "task",
+  );
+  expect(nested?.event).toMatchObject({
+    isError: true,
+    result: { content: [{ type: "text", text: "Tool task not found" }] },
+  });
+}
+
 async function pausedStatus(fixture: NativeFixture) {
   const deadline = Date.now() + 8000;
   for (;;) {
@@ -748,10 +738,11 @@ async function detachedJob(fixture: NativeFixture, mainMode: "pause" | "wait" | 
     await waitUntil(() => fixture.mainTools.includes("wait"), "Main's native wait tool");
   } else if (mainMode === "pause") {
     await waitUntil(
-      () => fixture.mainEnds.some((event) => event.awaitingAsyncWork === true),
+      () => fixture.mainPauses.some((event) => event.awaiting),
       "native async scheduling pause",
     );
     await fixture.session.waitForIdle();
+    expect(fixture.session.isRunActive).toBe(true);
   }
   expect(fixture.errors).toEqual([]);
   expect(
@@ -795,12 +786,11 @@ for (const [mode, mainMode] of [
       running = fixture.start();
       const job = await detachedJob(fixture, mainMode);
       // Release only after the real host has detached the child and Main has
-      // entered a native wait or emitted an awaitingAsyncWork scheduling pause.
+      // entered a native wait or paused its run on external work.
       fixture.releaseChild();
       await job.promise;
       await running;
-      await fixture.session.settleAsyncWork();
-      await fixture.session.waitForIdle();
+      await fixture.session.waitForRunEnd();
       expect(fixture.errors).toEqual([]);
       expect(fixture.counts().reviews).toBe(0);
       const status = await pausedStatus(fixture);
@@ -817,24 +807,15 @@ for (const [mode, mainMode] of [
         expect(fixture.counts().childRequests).toBe(mode === "recursion" ? 2 : 1);
         expect(fixture.counts().childAborted).toBe(false);
         if (mainMode === "pause") {
-          expect(
-            fixture.mainEnds.some((event) => event.isTerminal === false && event.awaitingAsyncWork),
-          ).toBe(true);
+          expect(fixture.mainPauses.some((event) => event.yielded && event.awaiting)).toBe(true);
+          expect(fixture.session.isRunActive).toBe(false);
           expect(
             fixture.session.messages.some(
               (message) => message.role === "custom" && message.customType === "async-result",
             ),
           ).toBe(true);
         }
-        if (mode === "recursion") {
-          const nested = fixture.childEvents.find(
-            ({ event }) => event.type === "tool_execution_end" && event.toolName === "task",
-          );
-          expect(nested).toBeDefined();
-          expect(JSON.stringify(nested)).toMatch(
-            /not allowed|disabled|cannot spawn|not available/i,
-          );
-        }
+        if (mode === "recursion") expectRecursionDenied(fixture);
       } else if (mode === "prompt" || mode === "deny") {
         const refusal = fixture.childEvents.find(
           ({ event }) =>
@@ -863,7 +844,7 @@ async function stopNativeAuto(fixture: NativeFixture) {
 
 for (const interruption of ["auto stop", "new user input"] as const) {
   test(`Auto ${interruption} drains its detached child and preserves unrelated native work`, async () => {
-    const fixture = await nativeFixture("held-yield", { detached: true, mainMode: "pause" });
+    const fixture = await nativeFixture("held-result", { detached: true, mainMode: "pause" });
     let running: Promise<void> | undefined;
     let unrelatedAborted = false;
     const releaseUnrelated = Promise.withResolvers<void>();
@@ -913,8 +894,7 @@ for (const interruption of ["auto stop", "new user input"] as const) {
       releaseUnrelated.resolve();
       await unrelated.promise;
       await running;
-      await fixture.session.settleAsyncWork();
-      await fixture.session.waitForIdle();
+      await fixture.session.waitForRunEnd();
       expect(fixture.errors).toEqual([]);
       expect(fixture.counts()).toMatchObject({ childRequests: 1, childAborted: false, reviews: 0 });
       expect(JSON.stringify(fixture.session.messages)).toContain(fixture.leafResult);
@@ -943,7 +923,7 @@ for (const interruption of ["auto stop", "new user input"] as const) {
 
 for (const cancellation of ["Main interrupt", "explicit native job cancellation"] as const) {
   test(`OMP retains ${cancellation} behavior independently of Auto`, async () => {
-    const fixture = await nativeFixture("held-yield", { detached: true, mainMode: "stream" });
+    const fixture = await nativeFixture("held-result", { detached: true, mainMode: "stream" });
     let running: Promise<void> | undefined;
     try {
       running = fixture.start();
@@ -966,7 +946,7 @@ for (const cancellation of ["Main interrupt", "explicit native job cancellation"
       }
       await job.promise;
       await running;
-      await fixture.session.settleAsyncWork();
+      await fixture.session.waitForRunEnd();
       expect(job.status).toBe(cancellation === "Main interrupt" ? "completed" : "cancelled");
       expect(fixture.counts().childAborted).toBe(cancellation !== "Main interrupt");
       expect(fixture.counts().reviews).toBe(0);
@@ -1003,12 +983,12 @@ test("Auto stop drains a real child-owned native async Bash descendant", async (
     await descendant.promise;
     fixture.releaseChild();
     await Promise.all([owned.promise, running]);
-    await fixture.session.settleAsyncWork();
+    await fixture.session.waitForRunEnd();
     expect(owned.status).toBe("completed");
     expect(descendant.status).toBe("completed");
-    expect(descendant.resultText).toContain("native-descendant-finished");
+    expect(descendant.resultTail?.lines).toContain("native-descendant-finished");
     expect(fixture.counts()).toMatchObject({ childAborted: false, reviews: 0 });
-    // Native async-result delivery may add a third turn before terminal yield.
+    // Native async-result delivery may add a third turn before the final report.
     expect(fixture.counts().childRequests).toBeGreaterThanOrEqual(2);
     expect(await pausedStatus(fixture)).toMatchObject({
       status: "paused",
@@ -1081,10 +1061,14 @@ for (const targetState of ["active", "idle", "parked"] as const) {
         completionVerified: false,
       });
       fixture.releaseChild();
-      await initialRef.session!.waitForIdle();
+      await waitUntil(
+        () => initialRef.status === "idle" || initialRef.status === "parked",
+        "native rereview run end",
+      );
+      await initialRef.session?.waitForIrcReplies();
       fixture.releaseMain();
       await running;
-      await fixture.session.settleAsyncWork();
+      await fixture.session.waitForRunEnd();
       expect(fixture.counts().childAborted).toBe(false);
       expect(fixture.errors).toEqual([]);
       expect(await pausedStatus(fixture)).toMatchObject({
@@ -1142,14 +1126,14 @@ for (const targetState of ["idle", "parked"] as const) {
         selectedAction: { skill: { name: "rasen-security" }, receipts: [] },
       });
       fixture.releaseChild();
-      await ref.session!.waitForIdle();
       await waitUntil(
         () => ref.status === "idle" || ref.status === "parked",
         "accepted native rereview result",
       );
+      await ref.session?.waitForIrcReplies();
       fixture.releaseMain();
       await running;
-      await fixture.session.settleAsyncWork();
+      await fixture.session.waitForRunEnd();
       const status = await pausedStatus(fixture);
       expect(status.selectedAction).toMatchObject({ skill: { name: "rasen-ship" } });
       const settled = fixture.journal().filter((record) => record.kind === "action-settled");
@@ -1199,7 +1183,7 @@ test("Auto accepts the original native reviewer task after active steering settl
       "original reviewer processes its injected steering",
     );
     expect(fixture.childContexts.at(-1)).toContain("Recheck the native fixture");
-    // Native delivery may accept the original yield before its injected follow-up
+    // Native delivery may accept the original report before its injected follow-up
     // finishes. The semantic boundary must still await all native work.
     expect(await fixture.status()).toMatchObject({
       completionVerified: false,
@@ -1212,7 +1196,7 @@ test("Auto accepts the original native reviewer task after active steering settl
     expect(original.status).toBe("completed");
     fixture.releaseMain();
     await running;
-    await fixture.session.settleAsyncWork();
+    await fixture.session.waitForRunEnd();
     expect((await pausedStatus(fixture)).selectedAction).toMatchObject({
       skill: { name: "rasen-ship" },
     });

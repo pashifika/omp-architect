@@ -13,6 +13,7 @@ import {
   ExtensionRuntime,
   loadExtensionFromFactory,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { TOP_LEVEL_AGENT } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import type { RasenSnapshot } from "../src/auto/rasen.ts";
 import { digest, type ReviewRequest } from "../src/core.ts";
@@ -46,17 +47,17 @@ async function fixture() {
     reference: "skill://rasen-apply-change",
   };
   const registry = new AgentRegistry();
+  const asyncJobManager = new AsyncJobManager({});
   const session = {
-    asyncJobManager: new AsyncJobManager({}),
-    getAgentId: () => "main",
+    asyncJobManager,
+    getAgentId: () => TOP_LEVEL_AGENT.id,
     sessionId: sessionManager.getSessionId(),
-    hasPendingAsyncWork: () => false,
     waitForAdmittedSubmissions: async () => {},
     waitForIrcReplies: async () => {},
-    settleAsyncWork: async () => {},
-    waitForIdle: async () => {},
+    waitForRunEnd: async () => {},
+    waitForTurnObservations: async () => {},
   } as unknown as AgentSession;
-  registry.register({ id: "main", displayName: "Main", kind: "main", session });
+  registry.register({ id: TOP_LEVEL_AGENT.id, displayName: "Main", kind: "main", session });
   const runtime = new ExtensionRuntime();
   runtime.appendEntry = ((type: string, data: unknown) =>
     sessionManager.appendCustomEntry(type, data)) as unknown as typeof runtime.appendEntry;
@@ -99,7 +100,7 @@ async function fixture() {
   const ctx = {
     cwd,
     sessionManager,
-    agent: { kind: "main", id: "main", name: "main", depth: 0 },
+    agent: TOP_LEVEL_AGENT,
     models: { resolve: () => undefined },
     hasUI: true,
     isIdle: () => true,
@@ -150,13 +151,13 @@ async function fixture() {
         );
     },
     async recovery() {
-      const id = await sessionManager.saveArtifact("Diagnose the host admission refusal", "review");
+      const id = await sessionManager.saveArtifact("Diagnose the host admission refusal");
       expect(id).toBeTruthy();
       return extension.tools
         .get("architect_checkpoint")!
         .definition.execute(
           "recovery",
-          { phase: "recovery", evidenceRef: `artifact://${id}` },
+          { phase: "recovery", evidenceRef: `local://${id}.log` },
           undefined,
           undefined,
           ctx,
@@ -164,25 +165,27 @@ async function fixture() {
     },
     async close() {
       await extension.handlers.get("session_shutdown")![0]({ type: "session_shutdown" }, ctx);
-      session.asyncJobManager!.dispose();
+      asyncJobManager.dispose();
       await fs.rm(cwd, { recursive: true, force: true });
     },
   };
 }
 
-test("Auto recovery sees native spawn refusals and both status transports without duplicate failures", async () => {
+test("Auto recovery sees native spawn refusals and status without duplicate failures", async () => {
   const f = await fixture();
   try {
     await f.start();
     let reason = "";
-    for (const spawnKey of ["HostVerify", "FrontendVerify"]) {
+    for (const [itemIndex, spawnKey] of ["HostVerify", "FrontendVerify"].entries()) {
       const denied = await f.extension.handlers.get("before_subagent_spawn")![0](
         {
           type: "before_subagent_spawn",
           agent: "omp-reviewer",
-          invocationKind: "eval",
+          invocationKind: "task",
           patterns: [],
           spawnKey,
+          parentToolCallId: "task-error-1",
+          itemIndex,
         },
         f.ctx,
       );
@@ -203,15 +206,9 @@ test("Auto recovery sees native spawn refusals and both status transports withou
     await f.result("task-error-1", "task", { agent: "omp-reviewer" }, failure);
     await f.result("task-error-1", "task", { agent: "omp-reviewer" }, failure);
     expect((await f.status()).value.architect.pendingRecovery).toBe(false);
-    for (const [id, toolName, input] of [
-      ["native-status", "auto_status", {}],
-      ["xd-status", "write", { path: "xd://auto_status", content: "{}" }],
-    ] as const) {
-      const { result } = await f.status();
-      await f.result(id, toolName, input, result);
-      // Native XD dispatch can expose inner and outer results with one call ID.
-      await f.result(id, "auto_status", {}, result);
-    }
+    const { result } = await f.status();
+    await f.result("native-status", "auto_status", {}, result);
+    await f.result("native-status", "auto_status", {}, result);
     expect((await f.status()).value.architect.pendingRecovery).toBe(false);
     await f.result("task-error-2", "task", { agent: "omp-reviewer" }, failure);
     expect((await f.status()).value).toMatchObject({
@@ -224,29 +221,32 @@ test("Auto recovery sees native spawn refusals and both status transports withou
     const snapshot = JSON.parse(f.requests[0].evidence);
     expect(snapshot.pendingRecovery).toBe(true);
     const records = snapshot.recentToolEvidence.map((entry: string) => JSON.parse(entry));
-    expect(records).toHaveLength(6);
+    expect(records).toHaveLength(5);
     const denials = records.filter((record: { kind: string }) => record.kind === "gate_denial");
     expect(denials).toHaveLength(2);
     expect(denials.map((record: { input: { spawnKey: string } }) => record.input.spawnKey)).toEqual(
       ["HostVerify", "FrontendVerify"],
     );
-    for (const record of denials)
+    for (const [itemIndex, record] of denials.entries())
       expect(record).toMatchObject({
         tool: "before_subagent_spawn",
         executed: false,
         isError: true,
         output: reason,
-        input: { agent: "omp-reviewer", invocationKind: "eval" },
+        input: {
+          agent: "omp-reviewer",
+          invocationKind: "task",
+          parentToolCallId: "task-error-1",
+          itemIndex,
+        },
       });
     const diagnostics = records.filter((record: { kind: string }) => record.kind === "diagnostic");
-    expect(diagnostics).toHaveLength(2);
-    for (const record of diagnostics) {
-      expect(record).toMatchObject({ tool: "auto_status", isError: false });
-      expect(JSON.parse(record.output)).toMatchObject({
-        selectedAction: { skill: { name: "rasen-apply-change" } },
-        completionVerified: false,
-      });
-    }
+    expect(diagnostics).toHaveLength(1);
+    expect(diagnostics[0]).toMatchObject({ tool: "auto_status", isError: false });
+    expect(JSON.parse(diagnostics[0].output)).toMatchObject({
+      selectedAction: { skill: { name: "rasen-apply-change" } },
+      completionVerified: false,
+    });
     expect(records.filter((record: { tool: string }) => record.tool === "task")).toHaveLength(2);
     expect((await f.status()).value).toMatchObject({
       completionVerified: false,
@@ -266,7 +266,7 @@ test("missing-model admission refusal is recovery evidence even without a task r
         {
           type: "before_subagent_spawn",
           agent: "omp-worker",
-          invocationKind: "task",
+          invocationKind: "eval",
           patterns: [],
         },
         f.ctx,
@@ -281,7 +281,7 @@ test("missing-model admission refusal is recovery evidence even without a task r
       kind: "gate_denial",
       executed: false,
       isError: true,
-      input: { agent: "omp-worker", invocationKind: "task" },
+      input: { agent: "omp-worker", invocationKind: "eval" },
       output: reason,
     });
   } finally {

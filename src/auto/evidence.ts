@@ -1,9 +1,14 @@
-import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
-import { unwrapHashlineHeaderPath } from "@oh-my-pi/pi-coding-agent/tools/plan-mode-guard";
-import { createHash } from "node:crypto";
-import { loadSessionMessagesReadOnly } from "@oh-my-pi/pi-coding-agent/session/session-loader";
-import type { NativeAsyncHost } from "./async.ts";
+import {
+  type AgentRef,
+  type AgentSession,
+  loadSessionMessagesReadOnly,
+  unwrapHashlineHeaderPath,
+} from "@oh-my-pi/pi-coding-agent";
 import type { AsyncJob } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { agentTranscriptStorage } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { createHash } from "node:crypto";
+import type { NativeAsyncHost } from "./async.ts";
 import {
   nativeResultModel,
   type NativeModelRoute,
@@ -39,7 +44,8 @@ export interface NativeActionReceipt {
   success: true;
 }
 
-type Producer = NonNullable<ReturnType<NativeAsyncHost["registry"]["get"]>>;
+type Message = AgentSession["messages"][number];
+type JobIdentity = Pick<AsyncJob, "id" | "generation">;
 
 type Dispatch = {
   requestId: string;
@@ -47,18 +53,17 @@ type Dispatch = {
   at: number;
   message?: string;
   recipients: Set<string>;
-  taskProducers: Map<string, Producer>;
+  producers: Map<string, AgentRef>;
   results: Map<string, Record<string, unknown>>;
   progress: Map<string, Record<string, unknown>>;
   consumed: Set<string>;
   incoming: Map<string, string>;
-  priorOutcomes: ReadonlySet<object>;
-  priorJobs: ReadonlySet<object>;
+  priorOutcomes: ReadonlySet<number>;
+  jobGeneration: number;
   asyncJobId?: string;
-  taskJobs: Map<string, AsyncJob>;
+  taskJobs: Map<string, JobIdentity>;
   taskModels: Map<string, NativeProducerModel>;
   registrationWatches: Map<string, () => void>;
-  pendingTaskRoles: Map<string, string>;
   rejectedTaskIds: Set<string>;
 };
 const record = (value: unknown): Record<string, unknown> | undefined =>
@@ -101,6 +106,26 @@ function yieldEvidence(values: unknown[]): string | undefined {
   return JSON.stringify(items);
 }
 
+/** A message-result agent's final report, not narration from a tool-call or interrupted turn. */
+function reportText(message: Message | undefined): string | undefined {
+  if (message?.role !== "assistant" || message.stopReason !== "stop") return;
+  const text: string[] = [];
+  for (const part of message.content) {
+    if (part.type === "toolCall") return;
+    if (part.type === "text" && part.text) text.push(part.text);
+  }
+  return text.join("\n");
+}
+
+function ownTaskRow(details: AsyncJob["latestDetails"], key: "progress" | "results", id: string) {
+  const rows = details?.[key];
+  if (!Array.isArray(rows)) return;
+  for (const item of rows) {
+    const row = record(item);
+    if (row?.id === id) return row;
+  }
+}
+
 /** Action-scoped native evidence, never a workflow or cancellation ledger. */
 export class NativeActionEvidence {
   private readonly requests = new Map<string, Dispatch>();
@@ -125,6 +150,8 @@ export class NativeActionEvidence {
           ? input.message
           : undefined;
     if (tool !== "task" && typeof message !== "string") return;
+    const manager = this.host.session.asyncJobManager;
+    const ownerId = this.host.session.getAgentId();
     this.requests.set(callId, {
       requestId: crypto.randomUUID(),
       admission: {
@@ -142,7 +169,7 @@ export class NativeActionEvidence {
       at: Date.now(),
       ...(typeof message === "string" ? { message } : {}),
       recipients: new Set(),
-      taskProducers: new Map(),
+      producers: new Map(),
       results: new Map(),
       progress: new Map(),
       consumed: new Set(),
@@ -150,20 +177,17 @@ export class NativeActionEvidence {
       taskJobs: new Map(),
       taskModels: new Map(),
       registrationWatches: new Map(),
-      pendingTaskRoles: new Map(),
       rejectedTaskIds: new Set(),
-      priorJobs: new Set(this.host.session.asyncJobManager?.getAllJobs() ?? []),
-      // Historical terminal outcomes cannot certify a later semantic request,
-      // including when millisecond timestamps collide. This never owns jobs.
+      jobGeneration: manager?.latestGeneration ?? 0,
+      // Running work may receive an admitted steer, but a previously settled
+      // generation cannot certify it, even when millisecond timestamps collide.
       priorOutcomes: new Set(
-        this.host.session.asyncJobManager
-          ?.getAllJobs()
-          .filter(
-            (job) =>
-              job.type === "task" &&
-              job.ownerId === this.host.session.getAgentId() &&
-              job.status !== "running",
-          ) ?? [],
+        typeof message === "string"
+          ? manager
+              ?.getAllJobs({ ownerId })
+              .filter((job) => job.type === "task" && job.status !== "running")
+              .map((job) => job.generation)
+          : undefined,
       ),
     });
   }
@@ -173,195 +197,165 @@ export class NativeActionEvidence {
     const envelope = record(details);
     const data = record(envelope?.message) ?? envelope;
     if (!request || !data) return;
-    if (data.op === "send" && data.from === this.host.session.getAgentId()) {
-      for (const item of Array.isArray(data.receipts) ? data.receipts : []) {
+    const ownerId = this.host.session.getAgentId();
+    if (request.message !== undefined) {
+      if (data.op !== "send" || data.from !== ownerId || !Array.isArray(data.receipts)) return;
+      for (const item of data.receipts) {
         const receipt = record(item);
-        if (typeof receipt?.to === "string" && receipt.outcome !== "failed")
-          request.recipients.add(receipt.to);
+        if (
+          typeof receipt?.to !== "string" ||
+          (receipt.outcome !== "injected" &&
+            receipt.outcome !== "woken" &&
+            receipt.outcome !== "revived")
+        )
+          continue;
+        const ref = this.host.registry.get(receipt.to);
+        if (!ref || ref.parentId !== ownerId || request.producers.has(ref.id)) continue;
+        request.producers.set(ref.id, ref);
+        request.recipients.add(ref.id);
       }
+      return;
     }
-    for (const key of ["results", "progress"]) {
-      for (const item of Array.isArray(data[key]) ? data[key] : []) {
-        const result = record(item);
-        if (typeof result?.id !== "string") continue;
-        request.recipients.add(result.id);
-        if (
-          request.message === undefined &&
-          !request.asyncJobId &&
-          key === "progress" &&
-          result.status === "pending" &&
-          typeof record(data.async)?.jobId === "string" &&
-          typeof result.agent === "string" &&
-          request.admission.allowedRoles.includes(result.agent)
-        )
-          request.pendingTaskRoles.set(result.id, result.agent);
-        const ref = this.host.registry.get(result.id);
-        if (request.message === undefined && ref && !request.taskProducers.has(result.id))
-          request.taskProducers.set(result.id, ref);
-        if (
-          request.taskProducers.get(result.id) === ref &&
-          ref?.sessionFile &&
-          !this.producerSessionFiles.has(ref)
-        )
-          this.producerSessionFiles.set(ref, ref.sessionFile);
-        if (
-          request.message === undefined &&
-          ref &&
-          request.taskProducers.get(result.id) === ref &&
-          ref.parentId === this.host.session.getAgentId() &&
-          typeof result.agent === "string"
-        )
-          this.producerRoles.set(ref, result.agent);
-        if (request.message === undefined && (key === "results" || result.status === "completed")) {
-          const model = nativeResultModel(result, this.host);
-          if (model) request.taskModels.set(result.id, model);
-          else request.taskModels.delete(result.id);
-        }
-        if (key === "results") request.results.set(result.id, result);
-        else request.progress.set(result.id, result);
-      }
-    }
+    const manager = this.host.session.asyncJobManager;
     const async = record(data.async);
-    if (typeof async?.jobId === "string") {
-      const job = this.host.session.asyncJobManager?.getJob(async.jobId);
-      if (
-        job?.agentId &&
-        job.type === "task" &&
-        job.ownerId === this.host.session.getAgentId() &&
-        !request.priorJobs.has(job)
-      ) {
-        request.recipients.add(job.agentId);
-        if (request.message === undefined) {
-          request.asyncJobId ??= job.id;
-          if (!request.taskJobs.has(job.agentId)) request.taskJobs.set(job.agentId, job);
-          this.watchTaskRegistration(request, job);
+    if (typeof async?.jobId === "string" && !request.asyncJobId) {
+      request.asyncJobId = async.jobId;
+      const ids = Array.isArray(async.jobIds) ? async.jobIds : [async.jobId];
+      // 19.6.1 lists all native spawn jobs in the initial batch receipt. A
+      // pending progress row alone cannot identify its job (e.g. a later wake).
+      for (const id of ids) {
+        if (typeof id !== "string") continue;
+        const job = manager?.getJob(id);
+        if (
+          !job?.agentId ||
+          job.type !== "task" ||
+          job.ownerId !== ownerId ||
+          job.generation <= request.jobGeneration ||
+          !this.matchingBatch(request, job)
+        )
+          continue;
+        const bound = request.taskJobs.get(job.agentId);
+        if (bound && bound.generation !== job.generation) {
+          request.rejectedTaskIds.add(job.agentId);
+          continue;
         }
+        request.taskJobs.set(job.agentId, { id: job.id, generation: job.generation });
       }
     }
-    this.observeBatchJobs(request);
+
+    // Only blocking children carry a final result on the initial tool
+    // receipt. Detached children use the own-row snapshot of their exact job.
+    for (const key of ["progress", "results"] as const) {
+      const rows = data[key];
+      if (!Array.isArray(rows)) continue;
+      for (const item of rows) {
+        const row = record(item);
+        if (typeof row?.id !== "string" || request.rejectedTaskIds.has(row.id)) continue;
+        const id = row.id;
+        const bound = request.taskJobs.get(id);
+        if (!bound && request.asyncJobId && key === "progress") continue;
+        if (bound) {
+          const job = this.currentTaskJob(bound, id);
+          if (!job || !this.matchingBatch(request, job)) continue;
+          this.watchTaskRegistration(request, job, row.agent);
+        } else if (key === "results") request.results.set(id, row);
+        else request.progress.set(id, row);
+        request.recipients.add(id);
+        const ref = this.host.registry.get(id);
+        if (ref) this.bindProducer(request, ref, row.agent);
+        if (!bound && (key === "results" || row.status === "completed"))
+          this.recordTaskModel(request, id, row);
+      }
+    }
   }
 
-  /** A native pending row precedes per-job details in queued batch launches. */
   private matchingBatch(request: Dispatch, job: AsyncJob): boolean {
     if (!job.agentId || request.rejectedTaskIds.has(job.agentId)) return false;
     const async = job.latestDetails?.async;
-    if (async !== undefined && record(async)?.jobId !== request.asyncJobId) {
-      if (request.taskJobs.get(job.agentId) === job || request.pendingTaskRoles.has(job.agentId))
-        request.rejectedTaskIds.add(job.agentId);
-      return false;
-    }
-    return (
-      async !== undefined ||
-      job.id === request.asyncJobId ||
-      request.pendingTaskRoles.has(job.agentId)
-    );
+    if (async === undefined || record(async)?.jobId === request.asyncJobId) return true;
+    request.rejectedTaskIds.add(job.agentId);
+    return false;
   }
 
-  /** Discover exact same-batch jobs, or uniquely correlated native pending rows. */
-  private observeBatchJobs(request: Dispatch): void {
-    if (request.message !== undefined || !request.asyncJobId) return;
-    const manager = this.host.session.asyncJobManager;
-    const candidates = new Map<string, AsyncJob[]>();
-    for (const job of manager?.getAllJobs() ?? []) {
-      if (
-        job.type !== "task" ||
-        job.ownerId !== this.host.session.getAgentId() ||
-        !job.agentId ||
-        request.priorJobs.has(job) ||
-        manager?.getJob(job.id) !== job
-      )
-        continue;
-      const peers = candidates.get(job.agentId) ?? [];
-      peers.push(job);
-      candidates.set(job.agentId, peers);
-    }
-    for (const [id, jobs] of candidates) {
-      const bound = request.taskJobs.get(id);
-      if (!bound && jobs.length !== 1) {
-        if (request.pendingTaskRoles.has(id)) request.rejectedTaskIds.add(id);
-        continue;
-      }
-      const job = bound ?? jobs[0];
-      if (!jobs.includes(job) || !this.matchingBatch(request, job)) continue;
-      if (!bound) request.taskJobs.set(id, job);
-      this.watchTaskRegistration(request, job);
-    }
+  private bindProducer(request: Dispatch, ref: AgentRef, role: unknown) {
+    if (!request.producers.has(ref.id)) request.producers.set(ref.id, ref);
+    if (request.producers.get(ref.id) !== ref || ref.parentId !== this.host.session.getAgentId())
+      return;
+    if (ref.sessionFile && !this.producerSessionFiles.has(ref))
+      this.producerSessionFiles.set(ref, ref.sessionFile);
+    if (typeof role === "string") this.producerRoles.set(ref, role);
   }
 
-  /** A detached task can return its pending row before native registration. */
-  private watchTaskRegistration(request: Dispatch, job: AsyncJob): void {
+  private recordTaskModel(request: Dispatch, id: string, row?: Record<string, unknown>) {
+    const model = nativeResultModel(row, this.host);
+    if (model) request.taskModels.set(id, model);
+    else request.taskModels.delete(id);
+  }
+
+  private currentTaskJob(expected: JobIdentity, agentId: string): AsyncJob | undefined {
+    const job = this.host.session.asyncJobManager?.getJob(expected.id);
+    if (
+      job?.generation === expected.generation &&
+      job.type === "task" &&
+      job.agentId === agentId &&
+      job.ownerId === this.host.session.getAgentId()
+    )
+      return job;
+  }
+
+  private watchTaskRegistration(request: Dispatch, job: AsyncJob, role: unknown) {
     const id = job.agentId;
     if (
       !id ||
       job.status !== "running" ||
-      request.taskProducers.has(id) ||
+      request.producers.has(id) ||
       request.registrationWatches.has(id) ||
-      this.host.registry.get(id)
+      this.host.registry.get(id) ||
+      typeof role !== "string" ||
+      !request.admission.allowedRoles.includes(role)
     )
       return;
-    const role = request.pendingTaskRoles.get(id) ?? request.progress.get(id)?.agent;
-    if (typeof role !== "string" || !request.admission.allowedRoles.includes(role)) return;
-    const stop = this.host.registry.onChange((event) => {
-      if (event.type !== "registered" || event.ref.id !== id) return;
-      request.registrationWatches.get(id)?.();
-      request.registrationWatches.delete(id);
-      if (
-        this.host.session.asyncJobManager?.getJob(job.id) !== job ||
-        job.type !== "task" ||
-        job.ownerId !== this.host.session.getAgentId() ||
-        job.agentId !== id ||
-        job.status !== "running" ||
-        request.priorJobs.has(job) ||
-        !this.matchingBatch(request, job)
-      )
-        return;
-      // Capture the first exact ref. Even an unexpected parent cannot be replaced
-      // later by a same-ID ref and inherit this dispatch's provenance.
-      request.taskProducers.set(id, event.ref);
-      if (event.ref.parentId !== this.host.session.getAgentId()) return;
-      this.producerRoles.set(event.ref, role);
-      if (event.ref.sessionFile) this.producerSessionFiles.set(event.ref, event.ref.sessionFile);
-    });
-    request.registrationWatches.set(id, stop);
     const release = () => {
       request.registrationWatches.get(id)?.();
       request.registrationWatches.delete(id);
     };
-    // Registration observers never outlive their admitted native operation.
+    const stop = this.host.registry.onChange((event) => {
+      if (event.type !== "registered" || event.ref.id !== id) return;
+      release();
+      const current = this.currentTaskJob(job, id);
+      if (
+        !current ||
+        (current.status !== "running" && current.status !== "completed") ||
+        (current.endTime !== undefined && current.endTime < event.ref.createdAt) ||
+        !this.matchingBatch(request, current)
+      )
+        return;
+      // Capture the first exact ref. A later same-ID ref must not inherit it.
+      this.bindProducer(request, event.ref, role);
+    });
+    request.registrationWatches.set(id, stop);
     void job.promise.then(release, release);
   }
 
-  /**
-   * Native task receipts, not a requested display name, bind the recipient role.
-   * Detached completion details may arrive only on the actual native job. Read
-   * those before IRC admission so active/idle/parked peers remain native-owned.
-   */
   recipient(id: string): { role: string; provenance?: NativeRecipientProvenance } | undefined {
     const ref = this.host.registry.get(id);
     if (!ref || ref.parentId !== this.host.session.getAgentId()) return;
-    for (const [callId, request] of this.requests) {
+    for (const request of this.requests.values()) {
       if (request.message !== undefined) continue;
-      this.observeBatchJobs(request);
       if (request.rejectedTaskIds.has(id)) return;
-      const job = request.taskJobs.get(id);
-      if (
-        job &&
-        (job.status === "running" || job.status === "completed") &&
-        job.latestDetails &&
-        this.host.session.asyncJobManager?.getJob(job.id) === job &&
-        job.ownerId === this.host.session.getAgentId() &&
-        job.agentId === id &&
-        !request.priorJobs.has(job)
-      ) {
-        const own = (items: unknown) =>
-          Array.isArray(items) ? items.filter((item) => record(item)?.id === id) : [];
-        this.receipt(callId, {
-          ...job.latestDetails,
-          progress: own(job.latestDetails.progress),
-          results: own(job.latestDetails.results),
-        });
+      const bound = request.taskJobs.get(id);
+      if (bound) {
+        const job = this.currentTaskJob(bound, id);
+        if (job && !this.matchingBatch(request, job)) return;
+        if (!job && !this.consumedTasks.has(ref)) continue;
+        if (job?.status === "completed" && request.producers.get(id) === ref) {
+          const row =
+            ownTaskRow(job.latestDetails, "results", id) ??
+            ownTaskRow(job.latestDetails, "progress", id);
+          this.recordTaskModel(request, id, row);
+        }
       }
-      if (request.taskProducers.get(id) !== ref) continue;
+      if (request.producers.get(id) !== ref) continue;
       const role = this.producerRoles.get(ref) ?? ref.history?.agent;
       if (!role || !request.admission.allowedRoles.includes(role)) continue;
       const model = request.taskModels.get(id);
@@ -385,49 +379,24 @@ export class NativeActionEvidence {
     if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) return receipts;
     for (const [callId, request] of this.requests) {
       if (signal.aborted) return receipts;
-      // Detached spawns stop emitting tool events after the original call
-      // returns. Their exact native jobs retain the terminal details, including
-      // complete yields, even when Auto scheduling is held. Never borrow a
-      // later wake's job, mutable output artifact, or a historical outcome.
-      if (request.message === undefined && request.asyncJobId) {
-        this.observeBatchJobs(request);
-        for (const job of request.taskJobs.values()) {
-          if (job.status !== "completed" || !this.matchingBatch(request, job)) continue;
-          try {
-            await job.promise;
-          } catch {
-            continue;
-          }
-          if (signal.aborted) return receipts;
-          if (job.status === "completed" && job.latestDetails) {
-            // A batched job's snapshot also contains its peers. Only this
-            // exact job's own terminal row is fresh; another peer's cached
-            // running row must not overwrite a later settled row.
-            const own = (value: unknown) =>
-              Array.isArray(value) ? value.filter((item) => record(item)?.id === job.agentId) : [];
-            this.receipt(callId, {
-              ...job.latestDetails,
-              progress: own(job.latestDetails.progress),
-              results: own(job.latestDetails.results),
-            });
-          }
-        }
-      }
       for (const id of request.recipients) {
         if (request.consumed.has(id) || request.rejectedTaskIds.has(id)) continue;
         const ref = this.host.registry.get(id);
-        if (!ref || ref.parentId !== this.host.session.getAgentId()) continue;
+        if (
+          !ref ||
+          request.producers.get(id) !== ref ||
+          ref.parentId !== this.host.session.getAgentId()
+        )
+          continue;
         if (ref.status !== "idle" && ref.status !== "parked") continue;
         const role = ref.history?.agent ?? this.producerRoles.get(ref);
         if (!role || !request.admission.allowedRoles.includes(role)) continue;
-        if (
-          request.message === undefined &&
-          (request.taskProducers.get(id) !== ref || this.consumedTasks.has(ref))
-        )
-          continue;
+        if (request.message === undefined && this.consumedTasks.has(ref)) continue;
         const acceptedAt = ref.lifecycle?.acceptedAt;
         const terminalAt = ref.lifecycle?.terminalAt;
         const producerSession = ref.session;
+        const producerFile = ref.sessionFile;
+        let settledJob: JobIdentity | undefined;
         let output: string | undefined;
         let producerModel = request.taskModels.get(id);
         let receiptId = `task:${callId}:${id}`;
@@ -436,26 +405,45 @@ export class NativeActionEvidence {
           // record and a later terminal response prove which request it answered.
           // An echoed request ID in model text is never provenance.
           const messages =
-            ref.session?.messages ??
-            (ref.sessionFile ? await loadSessionMessagesReadOnly(ref.sessionFile) : []);
+            producerSession?.messages ??
+            (producerFile
+              ? await loadSessionMessagesReadOnly(producerFile, agentTranscriptStorage(ref))
+              : []);
           const bound = request.incoming.get(id);
+          const ownerId = this.host.session.getAgentId();
+          let incomingId: string | undefined;
           const incoming = messages.findIndex((message) => {
-            if (message.role !== "custom" || message.customType !== "irc:incoming") return false;
-            const details = record(message.details);
-            if (typeof details?.id !== "string") return false;
-            if (bound) return details.id === bound;
-            return (
-              message.timestamp >= request.at &&
-              details.from === this.host.session.getAgentId() &&
-              details.message === request.message &&
-              !this.incomingOwners.has(details.id)
-            );
+            if (message.timestamp < request.at) return false;
+            let input: string;
+            if (message.role === "custom" && message.customType === "irc:incoming") {
+              const details = record(message.details);
+              if (
+                typeof details?.id !== "string" ||
+                details.from !== ownerId ||
+                details.message !== request.message ||
+                details.progress === true
+              )
+                return false;
+              input = `irc:${details.id}`;
+            } else if (
+              message.role === "user" &&
+              message.steering === true &&
+              message.attribution === "agent" &&
+              message.parentIrc &&
+              message.parentIrc.from === ownerId &&
+              message.parentIrc.body === request.message
+            ) {
+              // OMP persists an injected parent IRC request as a user-role
+              // steer, without the IRC event's ID. Bind its native sender,
+              // timestamp, body and ref generation, never its rendered text.
+              input = JSON.stringify([id, ref.generation, message.timestamp, message.parentIrc]);
+            } else return false;
+            if (bound ? input !== bound : this.incomingOwners.has(input)) return false;
+            incomingId = input;
+            return true;
           });
-          if (incoming < 0) continue;
+          if (incoming < 0 || incomingId === undefined) continue;
           const nativeIncoming = messages[incoming];
-          const incomingId = String(
-            record(nativeIncoming.role === "custom" ? nativeIncoming.details : undefined)?.id,
-          );
           request.incoming.set(id, incomingId);
           this.incomingOwners.set(incomingId, callId);
           const tail = messages.slice(incoming + 1);
@@ -463,7 +451,11 @@ export class NativeActionEvidence {
           // later wake result to an older semantic request.
           if (
             tail.some(
-              (message) => message.role === "custom" && message.customType === "irc:incoming",
+              (message) =>
+                (message.role === "custom" && message.customType === "irc:incoming") ||
+                (message.role === "user" &&
+                  (message.parentIrc || message.attribution === "user")) ||
+                (message.role === "developer" && message.userInitiated),
             )
           )
             continue;
@@ -478,36 +470,33 @@ export class NativeActionEvidence {
           const yielded = tail.findLast(
             (message) => message.role === "toolResult" && message.toolName === "yield",
           );
-          if (!yielded || yielded.role !== "toolResult" || yielded.isError) continue;
-          const result = record(yielded.details);
+          const endBoundary = yielded ? Math.max(terminalAt ?? 0, acceptedAt ?? 0) : terminalAt;
+          const responseAt = yielded ? acceptedAt : lastAssistant.timestamp;
           if (
-            result?.status !== "success" ||
-            (Array.isArray(result.type) && result.complete !== true) ||
-            !ref.lifecycle?.acceptedAt ||
-            ref.lifecycle.acceptedAt < nativeIncoming.timestamp
+            endBoundary === undefined ||
+            responseAt === undefined ||
+            responseAt < nativeIncoming.timestamp ||
+            endBoundary < responseAt
           )
             continue;
-          const outcome = this.host.session.asyncJobManager
-            ?.getAllJobs()
-            .filter(
-              (job) =>
-                job.type === "task" &&
-                !request.priorOutcomes.has(job) &&
-                job.agentId === id &&
-                job.ownerId === this.host.session.getAgentId() &&
-                job.endTime !== undefined &&
-                job.endTime >= nativeIncoming.timestamp &&
-                job.endTime >= ref.lifecycle!.acceptedAt! &&
-                job.startTime <= (ref.lifecycle!.terminalAt ?? ref.lifecycle!.acceptedAt!),
+          let outcome: AsyncJob | undefined;
+          for (const job of this.host.session.asyncJobManager?.getAllJobs({ ownerId }) ?? []) {
+            if (
+              job.type !== "task" ||
+              request.priorOutcomes.has(job.generation) ||
+              job.agentId !== id ||
+              job.ownerId !== ownerId ||
+              job.startTime > endBoundary ||
+              (job.endTime === undefined ? job.status !== "running" : job.endTime < responseAt)
             )
-            .sort(
-              (a, b) =>
-                b.startTime - a.startTime ||
-                b.endTime! - a.endTime! ||
-                Number(a.status === "completed") - Number(b.status === "completed"),
-            )[0];
-          // Yield acceptance precedes native finalization. Only its successful
-          // native task outcome can make the receipt eligible as action evidence.
+              continue;
+            if (
+              !outcome ||
+              job.startTime > outcome.startTime ||
+              (job.startTime === outcome.startTime && job.generation > outcome.generation)
+            )
+              outcome = job;
+          }
           if (!outcome || outcome.status !== "completed") continue;
           try {
             await outcome.promise;
@@ -515,70 +504,129 @@ export class NativeActionEvidence {
             continue;
           }
           if (signal.aborted) return receipts;
-          if (outcome.status !== "completed") continue;
-          // The native transcript carries the full original yields. Agent
-          // outputPath is mutable across wakes and is not request provenance.
-          const yields = tail.flatMap((message, index) => {
-            if (message.role !== "toolResult" || message.toolName !== "yield" || message.isError)
-              return [];
-            const details = record(message.details);
-            if (!details || details.status !== "success") return [];
-            if (details.data !== undefined) return [details];
-            if (details.useLastTurn !== true) return [details];
-            const prose = tail
-              .slice(0, index)
-              .findLast(
-                (entry) =>
-                  entry.role === "assistant" &&
-                  !entry.content.some((part) => part.type === "toolCall"),
-              );
-            const data =
-              prose?.role === "assistant"
-                ? prose.content
-                    .flatMap((part) => (part.type === "text" ? [part.text] : []))
-                    .join("\n")
-                : undefined;
-            return [{ ...details, data: data?.trim() ? data : undefined }];
-          });
-          const serving = ref.session?.servingModel;
-          producerModel = serving
-            ? nativeResultModel(
-                {
-                  resolvedModelIdentity: serving.modelIdentity,
-                  resolvedThinkingLevel: serving.thinkingLevel,
-                },
-                this.host,
+          const finalized = this.currentTaskJob(outcome, id);
+          if (finalized?.status !== "completed") continue;
+          settledJob = finalized;
+          if (yielded?.role === "toolResult") {
+            if (
+              yielded.isError ||
+              !lastAssistant.content.some(
+                (part) =>
+                  part.type === "toolCall" &&
+                  part.name === "yield" &&
+                  part.id === yielded.toolCallId,
               )
-            : undefined;
-          // The final native assistant is additional evidence against attributing
-          // a response to a newly selected model that never produced this turn.
+            )
+              continue;
+            // Preserve original yield bodies; the agent's output artifact can
+            // be overwritten by the next wake and cannot prove this request.
+            const yields = tail.flatMap((message, index) => {
+              if (message.role !== "toolResult" || message.toolName !== "yield") return [];
+              if (message.isError) return [undefined];
+              const details = record(message.details);
+              if (!details || details.data !== undefined || details.useLastTurn !== true)
+                return [details];
+              const prose = tail
+                .slice(0, index)
+                .findLast(
+                  (entry) =>
+                    entry.role === "assistant" &&
+                    !entry.content.some((part) => part.type === "toolCall"),
+                );
+              const text = reportText(prose);
+              return [{ ...details, data: text?.trim() ? text : undefined }];
+            });
+            output = yieldEvidence(yields);
+          } else if (finalized.agentOutputPublished === true) {
+            // Message-result wakes do not call yield or stamp acceptedAt.
+            // The native job explicitly records that this turn published its
+            // final report. A closed, textless or merely paused turn cannot.
+            output = reportText(lastAssistant);
+          }
+          const progress = ownTaskRow(finalized.latestDetails, "progress", id);
+          const serving = progress ? undefined : producerSession?.servingModel;
+          producerModel = nativeResultModel(
+            progress ??
+              (serving && {
+                resolvedModelIdentity: serving.modelIdentity,
+                resolvedThinkingLevel: serving.thinkingLevel,
+              }),
+            this.host,
+          );
           if (
             producerModel &&
             (lastAssistant.provider !== producerModel.provider ||
               lastAssistant.model !== producerModel.id)
           )
             producerModel = undefined;
-          output = yieldEvidence(yields);
-          receiptId = `yield:${id}:${outcome.id}:${outcome.startTime}:${yielded.toolCallId}:${yielded.timestamp}`;
-          if (this.acceptedReceipts.has(receiptId)) continue;
+          receiptId = `wake:${id}:${finalized.generation}:${incomingId}`;
         } else {
-          const taskJob = request.taskJobs.get(id);
-          if (taskJob && taskJob.status !== "completed") continue;
-          const result = request.results.get(id);
+          const bound = request.taskJobs.get(id);
+          let job: AsyncJob | undefined;
+          if (bound) {
+            const candidate = this.currentTaskJob(bound, id);
+            if (candidate?.status !== "completed" || !this.matchingBatch(request, candidate))
+              continue;
+            try {
+              await candidate.promise;
+            } catch {
+              continue;
+            }
+            job = this.currentTaskJob(bound, id);
+            if (signal.aborted) return receipts;
+            if (job?.status !== "completed" || !this.matchingBatch(request, job)) continue;
+            settledJob = job;
+          }
+          const result = job
+            ? ownTaskRow(job.latestDetails, "results", id)
+            : request.results.get(id);
+          const progress = job
+            ? ownTaskRow(job.latestDetails, "progress", id)
+            : request.progress.get(id);
           if (result && (result.exitCode !== 0 || result.error || result.aborted)) continue;
-          if (!result) {
-            const progress = request.progress.get(id);
-            if (progress?.status !== "completed") continue;
-            const extracted = record(progress.extractedToolData);
-            const yields = Array.isArray(extracted?.yield) ? extracted.yield : [];
-            // The original native job's complete extracted yields survive
-            // later wakes. useLastTurn without its body fails closed.
-            output = yieldEvidence(yields);
-          } else if (result.truncated !== true && typeof result.output === "string")
+          const row = result ?? progress;
+          if (!row || (!result && progress?.status !== "completed")) continue;
+          if (job) {
+            this.recordTaskModel(request, id, row);
+            producerModel = request.taskModels.get(id);
+          }
+          if (result && result.truncated !== true && typeof result.output === "string") {
             output = result.output;
-          else {
-            const extracted = record(result.extractedToolData);
-            output = yieldEvidence(Array.isArray(extracted?.yield) ? extracted.yield : []);
+          } else {
+            const extracted = record(row.extractedToolData);
+            if (Array.isArray(extracted?.yield) && extracted.yield.length) {
+              output = yieldEvidence(extracted.yield);
+            } else if (job?.endTime !== undefined) {
+              // Detached plain tasks retain only a summary in the job. Recover
+              // the raw report from its first run, never a later wake or the
+              // mutable agent output artifact.
+              const messages =
+                producerSession?.messages ??
+                (producerFile
+                  ? await loadSessionMessagesReadOnly(producerFile, agentTranscriptStorage(ref))
+                  : []);
+              let terminal: Message | undefined;
+              for (const message of messages) {
+                if (message.timestamp < job.startTime) continue;
+                if (
+                  message.timestamp > job.endTime ||
+                  (message.role === "custom" && message.customType === "irc:incoming") ||
+                  (message.role === "user" &&
+                    (message.parentIrc || (terminal && message.attribution === "user"))) ||
+                  (message.role === "developer" && message.userInitiated && terminal)
+                )
+                  break;
+                if (message.role === "assistant") terminal = message;
+              }
+              output = reportText(terminal);
+              if (
+                terminal?.role === "assistant" &&
+                producerModel &&
+                (terminal.provider !== producerModel.provider ||
+                  terminal.model !== producerModel.id)
+              )
+                producerModel = undefined;
+            }
           }
         }
         if (!output?.trim() || Buffer.byteLength(output) > maxBytes || signal.aborted) continue;
@@ -587,6 +635,8 @@ export class NativeActionEvidence {
           ref.parentId !== this.host.session.getAgentId() ||
           (ref.history?.agent ?? this.producerRoles.get(ref)) !== role ||
           ref.session !== producerSession ||
+          ref.sessionFile !== producerFile ||
+          (settledJob && this.currentTaskJob(settledJob, id)?.status !== "completed") ||
           (ref.status !== "idle" && ref.status !== "parked") ||
           ref.lifecycle?.acceptedAt !== acceptedAt ||
           ref.lifecycle?.terminalAt !== terminalAt
@@ -601,7 +651,7 @@ export class NativeActionEvidence {
           requestId: request.requestId,
           producer: {
             agentId: id,
-            sessionId: ref.session?.sessionId,
+            sessionId: producerSession?.sessionManager.getSessionId(),
             receiptId,
             artifactSha256: createHash("sha256").update(output).digest("hex"),
             ...(producerModel ? { model: { ...producerModel } } : {}),

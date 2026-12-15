@@ -44,8 +44,8 @@ import {
 import { autoRequest, autoUsage, briefRoot, parseAutoStart, renderBrief } from "./instructions.ts";
 import { completeAuto } from "./completion.ts";
 import { confirmAutoStart } from "./confirmation.ts";
-import { saveAutoPayload, reviewWrite, reviewCarrier } from "../artifacts.ts";
-import { createCommandEditor } from "../brief/editor.ts";
+import { literalEval, saveAutoPayload, reviewWrite, reviewCarrier } from "../artifacts.ts";
+import { commandArguments } from "../brief/editor.ts";
 import { readWorkspaceEvidence } from "./workspace.ts";
 import { createHash } from "node:crypto";
 import { NativeQuiescence, nativeAsyncHost, type NativeAsyncHost } from "./async.ts";
@@ -55,11 +55,7 @@ import {
   type NativeActionAdmission,
   type NativeActionReceipt,
 } from "./evidence.ts";
-import {
-  resolveNativeRoleRoute,
-  nativeStageReuseError,
-  nativeStageRouteMatches,
-} from "./model-route.ts";
+import { resolveNativeRoleRoute, nativeReuseError, nativeRouteMatches } from "./model-route.ts";
 import { NativeSpawnAdmissions } from "./spawn.ts";
 
 const autoPolicy =
@@ -102,35 +98,12 @@ const hash = (value: unknown) =>
 const json = <T>(value: T): T => JSON.parse(JSON.stringify(value));
 
 export function autoStepCarrier(input: Record<string, unknown>): boolean {
-  if (
-    input.language !== "js" ||
-    input.reset !== true ||
-    input.async === true ||
-    typeof input.code !== "string"
-  )
-    return false;
-  const match =
-    /^(?:await tool\.write\((\{[\s\S]*\})\)|console\.log\(await tool\.write\((\{[\s\S]*\})\)\));?$/.exec(
-      input.code.trim(),
-    );
-  if (!match) return false;
-  try {
-    const args = JSON.parse(match[1] ?? match[2]);
-    if (
-      args?.path !== "xd://auto_step" ||
-      typeof args.content !== "string" ||
-      Object.keys(args).some((key) => !["path", "content"].includes(key))
-    )
-      return false;
-    const params = JSON.parse(args.content);
-    return (
-      typeof params?.summary === "string" &&
-      params.summary.length <= 4000 &&
-      Object.keys(params).every((key) => ["summary", "result"].includes(key))
-    );
-  } catch {
-    return false;
-  }
+  const params = literalEval(input, "auto_step");
+  return (
+    typeof params?.summary === "string" &&
+    params.summary.length <= 4000 &&
+    Object.keys(params).every((key) => key === "summary" || key === "result")
+  );
 }
 
 export interface AutoDependencies {
@@ -544,7 +517,7 @@ export function createAutoController(
     const routes = active.admission.roleRoutes ?? {};
     return [
       `Jev selected the existing native skill ${active.skill.name}. Read the COMPLETE skill at ${JSON.stringify(active.skill.reference)} (native file ${JSON.stringify(active.skill.filePath)}, SHA-256 ${active.skill.sha256}); keep its meaning and internal process.`,
-      `Auto action: ${active.admission.actionId}\n\nEvery native task prompt must include the exact standalone action line above. Use the normal native leaf roles ${active.admission.allowedRoles.join(", ")}. Configured native model selectors by role: ${JSON.stringify(Object.fromEntries(Object.entries(routes).map(([role, r]) => [role, r.selector])))}. Do not add conflicting coarse effort overrides.`,
+      `Auto action: ${active.admission.actionId}\n\nEvery native task prompt must include the exact standalone action line above. Use the normal native leaf roles ${active.admission.allowedRoles.join(", ")}. Omit task model and effort: OMP routes each admitted role at spawn to ${JSON.stringify(Object.fromEntries(Object.entries(routes).map(([role, r]) => [role, r.selector])))}.`,
       "Use OMP task/async/IRC/wait normally. Leaves return scoped evidence; only Main reports the skill boundary. A child success flag is not whole-action or whole-change completion. Never load rasen-auto or launch foreign dispatch/parking processes. The selected skill may create/update its normal files including auto-run.json; preserve those records and their UI integration.",
       active.resume
         ? `Resume context: ${active.resume}. Read existing native and skill-owned evidence before resuming; do not reset counters or replay uncertain side effects.`
@@ -558,11 +531,13 @@ export function createAutoController(
     return `Complete the requested outcome for existing Rasen change ${change} according to its current artifacts. User guidance:\n${guidance}`;
   }
 
+  const completion = commandArguments(pi, "auto", (prefix) =>
+    cwd ? completeAuto(prefix, cwd, briefRoot(pi.pi.getAgentDir)) : null,
+  );
   pi.registerCommand("auto", {
     description:
       "Supervised native Rasen Auto: /auto start <change> [instructions | --brief pack [blocks] -- instructions], status, stop",
-    getArgumentCompletions: (prefix) =>
-      cwd ? completeAuto(prefix, cwd, briefRoot(pi.pi.getAgentDir)) : null,
+    getArgumentCompletions: completion.suggest,
     async handler(args, ctx) {
       if (ctx.agent.kind !== "main") return;
       const parts = args.trim().split(/\s+/);
@@ -672,7 +647,7 @@ export function createAutoController(
         }
         if (commandGeneration !== generation || signal.aborted || !ctx.isIdle()) return;
         stage = "confirmation";
-        const approved = await confirmAutoStart(pi.pi, ctx.ui, start.change, guidance, signal);
+        const approved = await confirmAutoStart(ctx.ui, start.change, guidance, signal);
         if (!approved || commandGeneration !== generation || !ctx.isIdle()) return;
         stage = "change snapshot";
         const snapshot = await readSnapshot(ctx.cwd, start.change, cliOptions(), signal);
@@ -782,6 +757,7 @@ export function createAutoController(
   const { Type } = pi.typebox;
   pi.registerTool({
     name: "auto_status",
+    loadMode: "essential",
     label: "Auto status",
     description:
       "Read the bounded Rasen run status. Cannot start, resume, reset, or grant permission.",
@@ -840,7 +816,7 @@ export function createAutoController(
       const expected = active.admission.roleRoutes?.[receipt.role];
       if (
         !active.admission.allowedRoles.includes(receipt.role) ||
-        (expected && !nativeStageRouteMatches(expected, receipt.producer.model))
+        (expected && !nativeRouteMatches(expected, receipt.producer.model))
       ) {
         receiptErrors.push("Native producer role/model did not match its admitted action");
         continue;
@@ -945,6 +921,7 @@ export function createAutoController(
   }
   pi.registerTool({
     name: "auto_step",
+    loadMode: "essential",
     label: "Auto next action",
     approval: "read",
     description:
@@ -1383,7 +1360,7 @@ export function createAutoController(
   return {
     async initialize(ctx: ExtensionContext) {
       cwd = ctx.cwd;
-      ctx.ui.setEditorComponent?.(createCommandEditor(pi.pi.CustomEditor));
+      completion.attach(ctx.ui);
       stop("Session changed; Auto does not resume automatically");
       run = undefined;
       activeContext = undefined;
@@ -1422,6 +1399,7 @@ export function createAutoController(
       }
     },
     shutdown() {
+      completion.dispose();
       stop("Session closed");
     },
     isRunning() {
@@ -1662,8 +1640,12 @@ export function createAutoController(
           const routeError = roleRouteErrors.get(active.admission.actionId)?.[role];
           if (routeError) return routeError;
           const route = active.admission.roleRoutes?.[role];
-          if (route && (task.model !== route.selector || task.effort !== undefined))
-            return `Preserve the configured native route for ${role} through native task model=${route.selector} without a conflicting coarse effort override`;
+          if (
+            route &&
+            ((task.model !== undefined && task.model !== route.selector) ||
+              task.effort !== undefined)
+          )
+            return `Omit model and effort for ${role}; Auto preserves its configured native route ${route.selector}`;
         }
       }
       if (messaging && nativeWork && Object.keys(active.admission.roleRoutes ?? {}).length) {
@@ -1681,7 +1663,7 @@ export function createAutoController(
           return "The native recipient's role/model route is unverified; use a fresh scoped native task";
         const routeError = roleRouteErrors.get(active.admission.actionId)?.[role];
         if (routeError) return routeError;
-        const error = nativeStageReuseError(
+        const error = nativeReuseError(
           nativeWork.host,
           recipient,
           active.admission.roleRoutes?.[role],
@@ -1697,14 +1679,11 @@ export function createAutoController(
         >;
         spawnAdmissions.admit(
           id,
-          active.admission.actionId,
           tasks.map((task) => ({
             agent: String(task.agent),
-            ...(typeof task.name === "string" ? { name: task.name } : {}),
             model:
               active.admission.roleRoutes?.[String(task.agent)]?.selector ??
               (bridge.state() ? routeAgent(String(task.agent), bridge.state()!.config) : undefined),
-            constrained: active.admission.roleRoutes?.[String(task.agent)] !== undefined,
           })),
         );
       }

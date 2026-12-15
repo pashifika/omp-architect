@@ -13,7 +13,7 @@ while a separate reviewer checks plans, recovery approaches, and completion evid
 
 ## Install
 
-Install [Bun](https://bun.sh) 1.3.14+ and [OMP](https://omp.sh) 18.5.1 or newer, then:
+Install [Bun](https://bun.sh) 1.4.4+ and [OMP](https://omp.sh) 19.6.1 or newer, then:
 
 ```bash
 git clone https://github.com/pashifika/omp-architect.git
@@ -54,12 +54,12 @@ for previews, alternative setups, and conflict handling.
 
 The main agent writes review material with OMP's existing `write` tool to
 `local://architect-review/NAME.md`, then calls `architect_checkpoint` with
-`{ phase, evidenceRef, steps? }`. An originating-session `artifact://ID` is also
-accepted; inline `summary` is not. The checkpoint snapshots the complete file into
+`{ phase, evidenceRef, steps? }`. A complete `local://N.log` from the same session
+is also accepted; inline `summary` is not. The checkpoint snapshots the complete file into
 native session artifacts. The default `maxReviewBytes` is 131072 UTF-8 bytes;
 oversized or invalid input is rejected without spending a review, never truncated.
 See the [native-file handoff examples](docs/architect.md#native-file-handoff) for
-direct and `xd://` calls. Restricted Eval carriers require `language: "js"` and
+direct and Eval calls. Restricted Eval calls require `language: "js"` and
 `reset: true` on each outer Eval call, which discards previous Eval variables.
 
 Use `/architect` to inspect Architect review status and `/auto status` or
@@ -74,7 +74,7 @@ loop, limits, and reports. See [Rasen Auto setup and limits](docs/rasen-auto.md)
 /auto start my-change --brief example ts -- Run focused tests first
 ```
 
-Auto preserves native OMP async settings, execution, messages, IRC, and result
+Auto preserves OMP's native async execution, messages, IRC, and result
 delivery. `/auto stop` or new user input revokes new Auto work and drains
 already-admitted children, preserving their normal results; it does not
 force-cancel them. Native cancellation is a separate explicit action. Auto moves
@@ -104,11 +104,11 @@ secrets or data you may not send.
 
 ## Requirements
 
-- **OMP 18.5.1 or newer** with an authenticated model provider.
-- **Bun 1.3.14 or newer** to install dependencies and run the checkout installer.
+- **OMP 19.6.1 or newer** with an authenticated model provider.
+- **Bun 1.4.4 or newer** to install dependencies and run the checkout installer.
 - **Git** to clone this repository.
 
-OMP 18.5.1 is the minimum supported host version; there is no upper version bound.
+OMP 19.6.1 is the minimum supported host version; there is no upper version bound.
 Development tracks the latest OMP SDK releases. To update all four SDK packages together:
 
 ```bash
@@ -116,7 +116,7 @@ bun update @oh-my-pi/pi-ai @oh-my-pi/pi-coding-agent @oh-my-pi/pi-utils @oh-my-p
 ```
 
 After updating, restore these four `devDependencies` to `"latest"` in `package.json`
-and keep the OMP/TUI peer ranges at `">=18.5.1"`; Bun may save concrete version ranges.
+and keep the OMP/TUI peer ranges at `">=19.6.1"`; Bun may save concrete version ranges.
 Then run `bun install --lockfile-only` to synchronize the lockfile with those declarations.
 Do not use `bun update --no-save` for a recorded update: it also skips saving the lockfile.
 

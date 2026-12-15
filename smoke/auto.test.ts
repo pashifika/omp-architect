@@ -161,11 +161,10 @@ async function loaderFixture(
     skills,
     model,
     modelRegistry: { getAvailable: () => [model] },
-    hasPendingAsyncWork: () => nativeManager.getAllJobs().some((job) => job.status === "running"),
     waitForAdmittedSubmissions: async () => {},
     waitForIrcReplies: async () => {},
-    settleAsyncWork: async () => {},
-    waitForIdle: async () => {},
+    waitForTurnObservations: async () => {},
+    waitForRunEnd: async () => {},
   } as unknown as AgentSession;
   nativeRegistry.register({
     id: "main",
@@ -318,7 +317,6 @@ async function loaderFixture(
     const input = {
       agent: role,
       task: `Auto action: ${action.actionId}\nInspect the scoped fixture`,
-      model: action.admission.roleRoutes[role].selector,
       solutionSpace: "Scoped fixture evidence",
     };
     if (!options.admitted) expect(await gate("task", input, id)).toBeUndefined();
@@ -359,9 +357,9 @@ async function loaderFixture(
     }
   };
   const evidence = async (content: string) => {
-    const id = await sessionManager.saveArtifact(content, "architect-review");
+    const id = await sessionManager.saveArtifact(content);
     if (!id) throw new Error("Fixture review artifact was not saved");
-    return `artifact://${id}`;
+    return `local://${id}.log`;
   };
   return {
     cwd,
@@ -836,11 +834,7 @@ async function jevAuthFixture(
         key: options.loginKey,
         source: "login",
       });
-    const settings = Settings.isolated({
-      "memory.backend": "off",
-      "bash.autoBackground.enabled": false,
-      "async.enabled": false,
-    });
+    const settings = Settings.isolated({ "memory.backend": "off" });
     const registry = new ModelRegistry(auth, path.join(authDir, "models.yml"), { settings });
     // ModelRegistry installs the host resolver; inject faults only after that.
     options.configureKeys?.(auth);
@@ -1042,7 +1036,7 @@ test("input and start hooks preserve the first timeout cause and bounded input p
   let now = 100000;
   const f = await loaderFixture({ noOutputTimeoutMs: 1000 }, { dependencies: { now: () => now } });
   const idle = Promise.withResolvers<void>();
-  f.nativeSession.waitForIdle = async () => idle.promise;
+  f.nativeSession.waitForRunEnd = async () => idle.promise;
   try {
     await f.start();
     now += 1001;
@@ -1288,7 +1282,7 @@ test("Auto stop drains native work without cancelling or consuming its result", 
   const cancelAll = spyOn(f.nativeManager, "cancelAll");
   const acknowledge = spyOn(f.nativeManager, "acknowledgeDeliveries");
   const consume = spyOn(f.nativeManager, "consumeJobResults");
-  f.nativeSession.waitForIdle = async () => {
+  f.nativeSession.waitForRunEnd = async () => {
     idleWaitStarted.resolve();
     await mainIdle.promise;
   };
@@ -1582,13 +1576,12 @@ test.each([
     expect(reviews).toBe(phase === "blocked" ? 0 : 1);
     const messages = f.messages.length;
     const gate = f.extension.handlers.get("tool_call")![0];
-    for (const event of [
-      { toolName: "auto_status", input: {} },
-      { toolName: "write", input: { path: "xd://auto_status", content: "{}" } },
-    ])
-      expect(
-        await gate({ type: "tool_call", toolCallId: crypto.randomUUID(), ...event }, f.ctx),
-      ).toBeUndefined();
+    expect(
+      await gate(
+        { type: "tool_call", toolName: "auto_status", toolCallId: crypto.randomUUID(), input: {} },
+        f.ctx,
+      ),
+    ).toBeUndefined();
     expect(
       await gate(
         {
@@ -1701,23 +1694,18 @@ test("active Auto status calls keep their tool budget, and terminal diagnostics 
         f.ctx,
       ),
     ).toBeUndefined();
-    expect(
-      await gate(
-        {
-          type: "tool_call",
-          toolCallId: "terminal-xd-status",
-          toolName: "write",
-          input: { path: "xd://auto_status", content: "{}" },
-        },
-        f.ctx,
-      ),
-    ).toBeUndefined();
     expect(await f.stop()).toBeUndefined();
     expect(f.counts()).toMatchObject({ decisions: 0, aborts: 0 });
   } finally {
     await f.close();
   }
 });
+
+function spillId(ref: string) {
+  const match = /^local:\/\/(\d+)\.log$/.exec(ref);
+  if (!match) throw new Error(`Expected a native session spill, received ${ref}`);
+  return match[1];
+}
 
 test("internal Auto payload uses a verified session artifact and context admission without a user prompt", async () => {
   const f = await loaderFixture();
@@ -1729,7 +1717,7 @@ test("internal Auto payload uses a verified session artifact and context admissi
     expect(delivery).toMatchObject({ role: "custom", display: false, attribution: "agent" });
     const details = delivery.details as { ref: string; sessionId: string; bytes: number };
     expect(details.sessionId).toBe(f.ctx.sessionManager.getSessionId());
-    const file = await f.ctx.sessionManager.getArtifactPath(details.ref.slice(11));
+    const file = await f.ctx.sessionManager.getArtifactPath(spillId(details.ref));
     expect(await Bun.file(file!).text()).toBe(String(delivery.content));
     expect(details.bytes).toBe(Buffer.byteLength(String(delivery.content)));
     expect(delivery.content).toContain(guidance);
@@ -2212,7 +2200,7 @@ test("the same existing skill can be selected again as a distinct native action"
     expect(records.filter((event) => event.kind === "action-settled")).toHaveLength(1);
     expect(
       records.find((event) => event.kind === "action-settled").nativeReceipts[0].artifactRef,
-    ).toStartWith("artifact://");
+    ).toMatch(/^local:\/\/\d+\.log$/);
   } finally {
     await f.close();
   }
@@ -2379,7 +2367,7 @@ for (const fresh of [true, false]) {
         },
       },
     );
-    f.nativeSession.waitForIdle = async () => {
+    f.nativeSession.waitForRunEnd = async () => {
       waiting.resolve();
       await idle.promise;
     };
@@ -2483,11 +2471,8 @@ test("normal authorization denial still pauses a selected ship skill without fal
 });
 
 test("Auto step Eval carriers accept only one reset-safe literal action boundary", () => {
-  const input = {
-    path: "xd://auto_step",
-    content: JSON.stringify({ summary: "Inspect current skill evidence" }),
-  };
-  const literal = `await tool.write(${JSON.stringify(input)})`;
+  const input = { summary: "Inspect current skill evidence" };
+  const literal = `await tool.auto_step(${JSON.stringify(input)})`;
   expect(autoStepCarrier({ language: "js", reset: true, code: literal })).toBe(true);
   expect(autoStepCarrier({ language: "js", reset: true, code: `console.log(${literal});` })).toBe(
     true,
@@ -2500,7 +2485,7 @@ test("Auto step Eval carriers accept only one reset-safe literal action boundary
     autoStepCarrier({
       language: "js",
       reset: true,
-      code: `await tool.write(${JSON.stringify({ ...input, content: JSON.stringify(result) })})`,
+      code: `await tool.auto_step(${JSON.stringify(result)})`,
     }),
   ).toBe(true);
   for (const candidate of [
@@ -2514,12 +2499,12 @@ test("Auto step Eval carriers accept only one reset-safe literal action boundary
     {
       language: "js",
       reset: true,
-      code: `const args = ${JSON.stringify(input)}; await tool.write(args)`,
+      code: `const args = ${JSON.stringify(input)}; await tool.auto_step(args)`,
     },
     ...["stage", "transition", "leadReview", "outcome"].map((key) => ({
       language: "js",
       reset: true,
-      code: `await tool.write(${JSON.stringify({ ...input, content: JSON.stringify({ summary: "Obsolete controller field", [key]: "verify" }) })})`,
+      code: `await tool.auto_step(${JSON.stringify({ ...input, [key]: "verify" })})`,
     })),
   ])
     expect(autoStepCarrier(candidate)).toBe(false);
@@ -2643,7 +2628,6 @@ for (const interrupt of ["stop", "input"] as const) {
           {
             agent: "omp-reviewer",
             task: `Auto action: ${first.action.actionId}\nInspect native evidence`,
-            model: first.action.admission.roleRoutes["omp-reviewer"].selector,
             solutionSpace: "Scoped evidence",
           },
           taskId,
@@ -2678,7 +2662,7 @@ for (const interrupt of ["stop", "input"] as const) {
       const held = f.journal().find((event) => event.kind === "action-held");
       expect(held.nativeReceipts[0].count).toBe(1);
       const bundlePath = await f.ctx.sessionManager.getArtifactPath(
-        held.nativeReceipts[0].artifactRef.slice("artifact://".length),
+        spillId(held.nativeReceipts[0].artifactRef),
       );
       expect(bundlePath).toBeTruthy();
       const bundleText = await Bun.file(bundlePath!).text();
@@ -2693,10 +2677,8 @@ for (const interrupt of ["stop", "input"] as const) {
           },
         ],
       });
-      expect(typeof bundle.receipts[0].artifactRef).toBe("string");
-      expect(bundle.receipts[0].artifactRef).toStartWith("artifact://");
       const evidencePath = await f.ctx.sessionManager.getArtifactPath(
-        bundle.receipts[0].artifactRef.slice("artifact://".length),
+        spillId(bundle.receipts[0].artifactRef),
       );
       expect(evidencePath).toBeTruthy();
       const retained = await Bun.file(evidencePath!).text();
@@ -2734,26 +2716,24 @@ for (const kind of ["deadline", "no-output"] as const) {
   });
 }
 
-for (const route of [
-  "auto_record",
-  "xd://auto_record",
-  "[xd://auto_record#ABCD]",
-  "XD://auto_record:raw",
-  "opaque-eval",
-] as const) {
+for (const route of ["auto_record", "opaque-eval", "record-via-eval"] as const) {
   test(`${route} cannot supply self-minted controller execution proof`, async () => {
     const f = await loaderFixture();
     try {
       await f.start();
       const selected = await f.step();
-      const tool =
-        route === "auto_record" ? "auto_record" : route === "opaque-eval" ? "eval" : "write";
+      const tool = route === "auto_record" ? "auto_record" : "eval";
       const input =
         route === "auto_record"
           ? { facts: "Controller bookkeeping only" }
-          : route === "opaque-eval"
-            ? { language: "js", reset: true, code: "console.log('Controller bookkeeping only')" }
-            : { path: route, content: "Controller bookkeeping only" };
+          : {
+              language: "js",
+              reset: true,
+              code:
+                route === "opaque-eval"
+                  ? "console.log('Controller bookkeeping only')"
+                  : 'await tool.auto_record({"facts":"Controller bookkeeping only"})',
+            };
       const id = crypto.randomUUID();
       expect(await f.gate(tool, input, id)).toBeUndefined();
       await f.toolResult(tool, input, id, {
@@ -2835,28 +2815,31 @@ test("native action leaves preserve role selectors and admitted queued spawns ac
       agent,
       name: `queued-${index}`,
       task: `Auto action: ${selected.action.actionId}\nExecute a scoped leaf`,
-      model: selected.action.admission.roleRoutes[agent].selector,
       solutionSpace: "Scoped native work",
     }));
+    for (const override of [{ model: "fixture/other" }, { effort: "low" }])
+      expect(await f.gate("task", { ...tasks[0], ...override })).toMatchObject({ block: true });
     expect(await f.gate("task", { tasks }, "parallel-call")).toBeUndefined();
     const job = f.nativeManager.register("task", "queued native task", async () => queued.promise, {
       ownerId: "main",
     });
     await f.extension.commands.get("auto")!.handler("stop", f.ctx);
     const spawn = f.extension.handlers.get("before_subagent_spawn")![0];
-    for (const task of tasks)
+    for (const [itemIndex, task] of tasks.entries())
       expect(
         await spawn(
           {
             type: "before_subagent_spawn",
             agent: task.agent,
             invocationKind: "task",
+            parentToolCallId: "parallel-call",
+            itemIndex,
             spawnKey: task.name,
-            patterns: [task.model],
+            patterns: [],
           },
           f.ctx,
         ),
-      ).toMatchObject({ model: task.model });
+      ).toMatchObject({ model: selected.action.admission.roleRoutes[task.agent].selector });
     expect(
       await spawn(
         {
@@ -3187,7 +3170,7 @@ for (const when of ["before-stop", "during-drain", "after-completion"] as const)
     const idle = Promise.withResolvers<void>();
     const waiting = Promise.withResolvers<void>();
     if (when === "during-drain")
-      f.nativeSession.waitForIdle = async () => {
+      f.nativeSession.waitForRunEnd = async () => {
         waiting.resolve();
         await idle.promise;
       };

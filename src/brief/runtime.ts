@@ -26,17 +26,12 @@
 //   `{blocks}`  where the selected blocks land (`_shared.md` only)
 // An unknown `{word}` is left exactly as written rather than emptied.
 //
-// Reads are synchronous because one completion path is: the editor's
-// `trySyncSlashCompletion` returns a value rather than a promise. A directory
-// listing of a handful of entries per keystroke is cheaper than a cache that can
-// disagree with the filesystem a `new` just changed.
-//
-// Interactive-mode only, by runtime constraint rather than by choice:
-// `pi.sendUserMessage` from a command handler injects nothing under `omp -p`,
-// and `addAutocompleteProvider` is a no-op outside the TUI.
+// OMP's command argument callback is synchronous. Read the pack list on demand
+// so newly scaffolded packs are visible immediately.
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { AutocompleteItem } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
 import { parseBriefDocument as parse, renderBriefText } from "./format.ts";
 
 const COMMAND = "brief";
@@ -56,92 +51,22 @@ interface CommandContext {
   ui: { notify(message: string, level: "info" | "warning" | "error"): void };
 }
 
-/** The editor's own completion provider, which this one wraps. */
+export interface BriefCommand {
+  description: string;
+  getArgumentCompletions(prefix: string): AutocompleteItem[] | null;
+  handler(args: string, ctx: CommandContext): Promise<void>;
+}
+
 interface Suggestion {
-  readonly value: string;
   readonly label: string;
   readonly description?: string;
   readonly aliases?: readonly string[];
 }
-interface SuggestionList {
-  readonly items: readonly Suggestion[];
-  /**
-   * The text being completed. Required: the editor reads it unconditionally to
-   * choose a renderer (`prefix.startsWith("/")`) and passes it back as the
-   * `query` of `applyCompletion`, so omitting it crashes the editor rather than
-   * degrading.
-   */
-  readonly prefix: string;
-}
-interface Edit {
-  readonly lines: readonly string[];
-  readonly cursorLine: number;
-  readonly cursorCol: number;
-}
-interface Completer {
-  getSuggestions(
-    lines: readonly string[],
-    lineIndex: number,
-    column: number,
-    extra?: unknown,
-  ): Promise<SuggestionList | null> | SuggestionList | null;
-  getForceFileSuggestions?(
-    lines: readonly string[],
-    lineIndex: number,
-    column: number,
-    extra?: unknown,
-  ): Promise<SuggestionList | null> | SuggestionList | null;
-  applyCompletion(
-    lines: readonly string[],
-    lineIndex: number,
-    column: number,
-    item: Suggestion,
-    query: string,
-  ): Edit | null;
-  getInlineHint(lines: readonly string[], lineIndex: number, column: number): unknown;
-  trySyncSlashCompletion(text: string): SuggestionList | null;
-  trySyncInlineReplace(text: string): unknown;
-}
 
-export interface BriefEditor {
-  handleInput(data: string): void;
-  insertText(text: string): void;
-  getText(): string;
-  isShowingAutocomplete(): boolean;
-}
-
-interface EditorKeybindings {
-  matches(data: string, action: "tui.input.submit"): boolean;
-}
-
-interface Pi {
+interface BriefHost {
   readonly cwd: string;
-  readonly pi?: {
-    getAgentDir?: () => string;
-    CustomEditor?: new (...args: unknown[]) => BriefEditor;
-  };
-  registerCommand(
-    name: string,
-    command: {
-      description: string;
-      handler: (args: string, ctx: CommandContext) => Promise<void>;
-    },
-  ): void;
-  on(
-    event: "session_start",
-    handler: (
-      event: unknown,
-      ctx: {
-        ui?: {
-          addAutocompleteProvider?: (factory: (inner: Completer) => Completer) => void;
-          setEditorComponent?: (
-            factory: (tui: unknown, theme: unknown, keybindings: EditorKeybindings) => BriefEditor,
-          ) => void;
-        };
-      },
-    ) => void,
-  ): void;
-  sendUserMessage(content: string): void;
+  getAgentDir(): string;
+  sendUserMessage(content: string): Promise<void>;
 }
 
 interface Block {
@@ -160,7 +85,7 @@ interface Pack {
   readonly blocks: readonly Block[];
 }
 
-const projectRoot = (pi: Pi): string => join(pi.cwd, ".omp", DIR_NAME);
+const projectRoot = (pi: BriefHost): string => join(pi.cwd, ".omp", DIR_NAME);
 
 /**
  * Where global packs live, or `null` when that cannot be established.
@@ -174,9 +99,9 @@ const projectRoot = (pi: Pi): string => join(pi.cwd, ".omp", DIR_NAME);
  * `HOME` is routinely unset, and `os.homedir()` would answer with a
  * `USERPROFILE` path that OMP itself may not use.
  */
-const globalRoot = (pi: Pi): string | null => {
-  const reported = pi.pi?.getAgentDir?.();
-  if (reported !== undefined && reported.length > 0) return join(reported, DIR_NAME);
+const globalRoot = (pi: BriefHost): string | null => {
+  const reported = pi.getAgentDir();
+  if (reported) return join(reported, DIR_NAME);
   const override = process.env[AGENT_DIR_ENV];
   if (override !== undefined && override.length > 0) return join(override, DIR_NAME);
   const home = process.env["HOME"];
@@ -226,7 +151,7 @@ const loadPack = (dir: string, name: string, global: boolean): Pack | null => {
 };
 
 /** Project first, so a project pack shadows a global one of the same name. */
-const listPacks = (pi: Pi): { name: string; dir: string; global: boolean }[] => {
+const listPacks = (pi: BriefHost): { name: string; dir: string; global: boolean }[] => {
   const found: { name: string; dir: string; global: boolean }[] = [];
   const project = projectRoot(pi);
   const global = globalRoot(pi);
@@ -273,7 +198,7 @@ const describe = (dir: string): string => {
  * This command's own surface, and nothing about individual packs: `/brief ` in
  * the editor already lists those with their descriptions.
  */
-const help = (pi: Pi, ctx: CommandContext): void => {
+const help = (pi: BriefHost, ctx: CommandContext): void => {
   const global = globalRoot(pi);
   const lines = [
     `/${COMMAND} <pack> <var> [block...] — assemble a prompt; blocks compose in the order you name them, and naming none adds no blocks; Space after <var> shows blocks, Tab selects, Enter submits only what you typed`,
@@ -310,7 +235,7 @@ aliases:
 Body for this block, naming the argument the invocation passed: \`{var}\`.
 `;
 
-const scaffold = (pi: Pi, words: readonly string[], ctx: CommandContext): void => {
+const scaffold = (pi: BriefHost, words: readonly string[], ctx: CommandContext): void => {
   const global = words[0] === GLOBAL;
   const name = global ? words[1] : words[0];
 
@@ -361,111 +286,68 @@ const scaffold = (pi: Pi, words: readonly string[], ctx: CommandContext): void =
   );
 };
 
-/**
- * What the cursor is completing, or `null` when this line is not this command's
- * argument list. `partial` is the token being typed and `taken` the arguments
- * complete before it.
- */
-const position = (
-  line: string,
-  column: number,
-): { taken: string[]; partial: string; start: number } | null => {
-  const before = line.slice(0, column);
-  const opening = new RegExp(`^\\s*/${COMMAND}\\s`).exec(before);
-  if (!opening) return null;
-  const start = /\s$/.test(before) ? before.length : before.lastIndexOf(" ") + 1;
-  return {
-    taken: before.slice(opening[0].length, start).split(/\s+/).filter(Boolean),
-    partial: before.slice(start),
-    start,
-  };
-};
-
-const candidates = (pi: Pi, taken: readonly string[]): Suggestion[] => {
-  const refs = listPacks(pi);
+const candidates = (pi: BriefHost, taken: readonly string[]): Suggestion[] => {
   if (taken.length === 0) {
     return [
-      ...refs.map((ref) => {
+      ...listPacks(pi).map((ref) => {
         const stated = describe(ref.dir);
         const scope = ref.global ? "(global)" : "";
         return {
-          value: ref.name,
           label: ref.name,
           description: [scope, stated].filter(Boolean).join(" ") || "pack",
         };
       }),
-      { value: "help", label: "help", description: `what /${COMMAND} itself does` },
-      { value: "new", label: "new", description: "scaffold a pack" },
+      { label: "help", description: `what /${COMMAND} itself does` },
+      { label: "new", description: "scaffold a pack" },
     ];
   }
   if (taken[0] === "new") {
     const global = taken.length === 1 ? globalRoot(pi) : null;
-    return global === null
-      ? []
-      : [{ value: GLOBAL, label: GLOBAL, description: `scaffold under ${global}` }];
+    return global === null ? [] : [{ label: GLOBAL, description: `scaffold under ${global}` }];
   }
   // A pack: its second argument is the free-form variable, the rest are blocks.
   if (taken.length === 1) return [];
-  const ref = refs.find((entry) => entry.name === taken[0]);
+  const ref = listPacks(pi).find((entry) => entry.name === taken[0]);
   const pack = ref ? loadPack(ref.dir, ref.name, ref.global) : null;
   if (!pack) return [];
   const used = taken.slice(2).map((name) => name.toLowerCase());
   return pack.blocks
     .filter((block) => !used.some((name) => answersTo(block, name)))
     .map((block) => ({
-      value: block.name,
       label: block.name,
       aliases: block.aliases,
       description: block.aliases.length > 0 ? `block, also ${block.aliases.join(", ")}` : "block",
     }));
 };
 
-/** Show empty scope lists too; Enter submission is kept separate by the editor. */
-const suggest = (
-  pi: Pi,
-  line: string,
-  column: number,
-  explicitTab = false,
-): SuggestionList | null => {
-  const spot = position(line, column);
-  if (!spot) return null;
-  const prefix = spot.partial.toLowerCase();
-  const items = candidates(pi, spot.taken).filter(
+const suggest = (pi: BriefHost, args: string) => {
+  const partial = /[^\s,]*$/.exec(args)![0];
+  const preceding = args.slice(0, args.length - partial.length);
+  const prefix = partial.toLowerCase();
+  const taken = preceding.split(/[\s,]+/).filter(Boolean);
+  const items = candidates(pi, taken).filter(
     (item) =>
-      item.value.toLowerCase().startsWith(prefix) ||
+      item.label.toLowerCase().startsWith(prefix) ||
       item.aliases?.some((alias) => alias.toLowerCase().startsWith(prefix)),
   );
   if (items.length === 0) return null;
   const exact = items.filter(
     (item) =>
-      item.value.toLowerCase() === prefix ||
+      item.label.toLowerCase() === prefix ||
       item.aliases?.some((alias) => alias.toLowerCase() === prefix),
   );
-  if (exact.length > 0 && !explicitTab) return null;
-  return { items: exact.length > 0 ? exact : items, prefix: spot.partial };
+  // OMP replaces the entire argument prefix, not just the final block token.
+  return (exact.length ? exact : items).map(({ label, description }) => ({
+    value: `${preceding}${label} `,
+    label,
+    description,
+  }));
 };
 
-/** Replaces the token under the cursor, so insertion never depends on the host's query. */
-const insert = (
-  lines: readonly string[],
-  lineIndex: number,
-  column: number,
-  item: Suggestion,
-): Edit | null => {
-  const line = lines[lineIndex] ?? "";
-  const spot = position(line, column);
-  if (!spot) return null;
-  const next = `${line.slice(0, spot.start)}${item.value} ${line.slice(column)}`;
+export function briefCommand(pi: BriefHost): BriefCommand {
   return {
-    lines: lines.map((text, index) => (index === lineIndex ? next : text)),
-    cursorLine: lineIndex,
-    cursorCol: spot.start + item.value.length + 1,
-  };
-};
-
-export default function brief(pi: Pi): void {
-  pi.registerCommand(COMMAND, {
     description: `Assemble a prompt from a ${DIR_NAME} pack; \`help\` lists them`,
+    getArgumentCompletions: (prefix: string) => suggest(pi, prefix),
     handler: async (args, ctx) => {
       const words = args
         .trim()
@@ -516,66 +398,9 @@ export default function brief(pi: Pi): void {
         return;
       }
 
-      pi.sendUserMessage(
+      await pi.sendUserMessage(
         renderBriefText(pack.shared, pack.variable, pack.blocks, value, requested),
       );
     },
-  });
-
-  // Argument completion. The editor's own provider offers nothing for a slash
-  // command's arguments, which is the gap this fills; everything else is
-  // delegated, `trySyncSlashCompletion` emphatically included — the editor
-  // calls that one from its *submit* handler and applies `items[0]` before
-  // sending, so answering it with argument candidates turns every Enter into
-  // an unasked-for insertion. Insertion of these items is done here rather
-  // than through the host's notion of which token is being replaced.
-  pi.on("session_start", (_event, ctx) => {
-    const HostEditor = pi.pi?.CustomEditor;
-    if (HostEditor) {
-      ctx.ui?.setEditorComponent?.(
-        (tui, theme, keybindings) =>
-          new (class extends HostEditor {
-            override handleInput(data: string): void {
-              if (/^\s*\/brief\s/.test(this.getText())) {
-                // Single-character Space does not trigger host autocomplete;
-                // its public insertion API does, without adding another token.
-                if (data === " ") {
-                  this.insertText(data);
-                  return;
-                }
-                // Never accept a popup (including a stale one) on submit.
-                // Escape dismisses it; the original submit key then runs normally.
-                if (
-                  (data === "\n" || keybindings.matches(data, "tui.input.submit")) &&
-                  this.isShowingAutocomplete()
-                ) {
-                  super.handleInput("\x1b");
-                }
-              }
-              super.handleInput(data);
-            }
-          })(tui, theme, keybindings),
-      );
-    }
-    ctx.ui?.addAutocompleteProvider?.(
-      (inner: Completer): Completer => ({
-        getSuggestions: (lines, lineIndex, column, extra) =>
-          suggest(pi, lines[lineIndex] ?? "", column) ??
-          inner.getSuggestions(lines, lineIndex, column, extra),
-        // Explicit Tab must use the same argument candidates as automatic display.
-        getForceFileSuggestions: (lines, lineIndex, column, extra) =>
-          suggest(pi, lines[lineIndex] ?? "", column, true) ??
-          (inner.getForceFileSuggestions
-            ? inner.getForceFileSuggestions(lines, lineIndex, column, extra)
-            : inner.getSuggestions(lines, lineIndex, column, extra)),
-        applyCompletion: (lines, lineIndex, column, item, query) =>
-          insert(lines, lineIndex, column, item) ??
-          inner.applyCompletion(lines, lineIndex, column, item, query),
-        getInlineHint: (lines, lineIndex, column) => inner.getInlineHint(lines, lineIndex, column),
-        // Enter-time hook: never answered here. See above.
-        trySyncSlashCompletion: (text) => inner.trySyncSlashCompletion(text),
-        trySyncInlineReplace: (text) => inner.trySyncInlineReplace(text),
-      }),
-    );
-  });
+  };
 }

@@ -1,6 +1,6 @@
 # Installation and plugin management
 
-Install Bun 1.3.14+ and OMP 18.5.1 or newer using their official installation instructions, then:
+Install Bun 1.4.4+ and OMP 19.6.1 or newer using their official installation instructions, then:
 
 ```bash
 git clone https://github.com/pashifika/omp-architect.git
@@ -44,7 +44,7 @@ This optional runtime is adapted from pashifika's supplied `brief` v0.1.0.
 Its private template packs are not distributed; Auto and standalone brief share
 the text-format renderer while retaining their separate command behavior.
 
-On OMP 18.5.1+, `bun run dev:install --with-brief` additionally links the separate
+`bun run dev:install --with-brief` additionally links the separate
 `omp-architect-brief` package from `src/brief`. It retains the standalone command,
 pack/block completion, and scaffolding behavior:
 
@@ -66,8 +66,8 @@ refuses an existing destination, including a symbolic link.
 
 Space shows block suggestions; Tab chooses one. Enter submits exactly the typed
 arguments, including while a suggestion popup is visible. LF retains the host's
-newline behavior. The shared editor keeps these guards for both Auto and brief,
-regardless of extension load order.
+newline behavior. Both commands use OMP's built-in composer, regardless of
+extension load order. Restart OMP after updating a linked checkout.
 
 The installer refuses another installation under the optional package name and
 checks existing native/legacy extension directories, configured extension paths,
@@ -89,8 +89,9 @@ OMP's `OMP_PROFILE` / `PI_PROFILE`, `PI_CONFIG_DIR`, `PI_CODING_AGENT_DIR` and
 existing XDG layout are honored through its own path helpers. In particular,
 `PI_CODING_AGENT_DIR` changes the agent directory, not the plugins/catalog root;
 use an OMP profile for an isolated installation. Invoke the command under the
-same environment/profile as your normal OMP sessions. It can also be run by
-absolute script path from another working directory.
+same environment/profile as your normal OMP sessions. To run from another
+directory, use `bun --no-env-file /absolute/path/to/scripts/dev-install.ts`
+so the invoking directory's `.env` cannot redirect the installation.
 
 The registered catalog is local to this checkout. `omp plugin discover
 omp-architect` reads its cached metadata; `omp plugin marketplace update
@@ -101,7 +102,7 @@ use source changes directly and are not upgraded by `omp plugin upgrade`.
 
 ## Updating OMP SDK dependencies
 
-OMP 18.5.1 is the minimum supported host version, with no upper bound. The
+OMP 19.6.1 is the minimum supported host version, with no upper bound. The
 development SDK dependencies track `latest`; update them together:
 
 ```bash
@@ -109,8 +110,8 @@ bun update @oh-my-pi/pi-ai @oh-my-pi/pi-coding-agent @oh-my-pi/pi-tui @oh-my-pi/
 ```
 
 Bun may save concrete version ranges during the update. Restore the four SDK
-`devDependencies` to `"latest"` in `package.json` and keep the OMP peer range at
-`">=18.5.1"`, then run `bun install --lockfile-only` to synchronize the lockfile.
+`devDependencies` to `"latest"` in `package.json` and keep the OMP and TUI peer ranges at
+`">=19.6.1"`, then run `bun install --lockfile-only` to synchronize the lockfile.
 Do not use `bun update --no-save` for a recorded update: it also skips saving the lockfile.
 
 Run the [development and integration checks](../CONTRIBUTING.md#development-and-verification)
